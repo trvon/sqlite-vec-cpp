@@ -207,6 +207,15 @@ template <typename T> Result<std::vector<T>> parse_vector_from_value(const Value
         std::vector<T> result(num_elements);
         std::memcpy(result.data(), blob.data(), blob.size());
 
+        if constexpr (std::is_floating_point_v<T>) {
+            for (const T v : result) {
+                if (!std::isfinite(v)) {
+                    return err<std::vector<T>>(Error::invalid_argument(
+                        "Non-finite floating-point value (NaN/Inf) in vector BLOB"));
+                }
+            }
+        }
+
         return Result<std::vector<T>>(std::move(result));
     } else if (value.is_text()) {
         // JSON format

@@ -459,8 +459,13 @@ int save_hnsw_index(sqlite3* db, const char* schema, const char* table,
         }
         auto stmt = detail::make_stmt(raw_stmt);
         auto config_blob = serialize_hnsw_config<T, Metric>(index.config());
-        sqlite3_bind_blob(stmt.get(), 1, config_blob.data(), static_cast<int>(config_blob.size()),
-                          SQLITE_TRANSIENT);
+        rc = sqlite3_bind_blob(stmt.get(), 1, config_blob.data(),
+                               static_cast<int>(config_blob.size()), SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW config: %s", sqlite3_errmsg(db));
+            return rc;
+        }
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
             if (pzErr)
@@ -483,7 +488,12 @@ int save_hnsw_index(sqlite3* db, const char* schema, const char* table,
         }
         auto stmt = detail::make_stmt(raw_stmt);
         uint64_t entry_data[2] = {index.entry_point(), index.max_layer()};
-        sqlite3_bind_blob(stmt.get(), 1, entry_data, sizeof(entry_data), SQLITE_TRANSIENT);
+        rc = sqlite3_bind_blob(stmt.get(), 1, entry_data, sizeof(entry_data), SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW entry point: %s", sqlite3_errmsg(db));
+            return rc;
+        }
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
             if (pzErr)
@@ -508,8 +518,13 @@ int save_hnsw_index(sqlite3* db, const char* schema, const char* table,
         }
         auto stmt = detail::make_stmt(raw_stmt);
         auto deleted_blob = serialize_deleted_ids(deleted_ids);
-        sqlite3_bind_blob(stmt.get(), 1, deleted_blob.data(),
-                          static_cast<int>(deleted_blob.size()), SQLITE_TRANSIENT);
+        rc = sqlite3_bind_blob(stmt.get(), 1, deleted_blob.data(),
+                               static_cast<int>(deleted_blob.size()), SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW deleted_ids: %s", sqlite3_errmsg(db));
+            return rc;
+        }
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
             if (pzErr)
@@ -566,9 +581,16 @@ int save_hnsw_index(sqlite3* db, const char* schema, const char* table,
 
             sqlite3_reset(stmt.get());
             sqlite3_clear_bindings(stmt.get());
-            sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(node_id));
-            sqlite3_bind_blob(stmt.get(), 2, node_blob.data(), static_cast<int>(node_blob.size()),
-                              SQLITE_TRANSIENT);
+            rc = sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(node_id));
+            if (rc == SQLITE_OK) {
+                rc = sqlite3_bind_blob(stmt.get(), 2, node_blob.data(),
+                                       static_cast<int>(node_blob.size()), SQLITE_TRANSIENT);
+            }
+            if (rc != SQLITE_OK) {
+                nodeSaveFailed = true;
+                failedNodeId = node_id;
+                return;
+            }
 
             rc = sqlite3_step(stmt.get());
             if (rc != SQLITE_DONE) {
@@ -819,9 +841,17 @@ int save_hnsw_node_incremental(sqlite3* db, const char* schema, const char* tabl
     auto stmt = detail::make_stmt(raw_stmt);
 
     auto node_blob = serialize_hnsw_node(node);
-    sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(node.id));
-    sqlite3_bind_blob(stmt.get(), 2, node_blob.data(), static_cast<int>(node_blob.size()),
-                      SQLITE_TRANSIENT);
+    rc = sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(node.id));
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_bind_blob(stmt.get(), 2, node_blob.data(), static_cast<int>(node_blob.size()),
+                               SQLITE_TRANSIENT);
+    }
+    if (rc != SQLITE_OK) {
+        if (pzErr)
+            *pzErr = sqlite3_mprintf("Failed to bind HNSW node %llu: %s",
+                                     static_cast<unsigned long long>(node.id), sqlite3_errmsg(db));
+        return rc;
+    }
 
     rc = sqlite3_step(stmt.get());
     if (rc != SQLITE_DONE && pzErr) {
@@ -878,9 +908,18 @@ int save_hnsw_nodes_incremental(sqlite3* db, const char* schema, const char* tab
 
         sqlite3_reset(stmt.get());
         sqlite3_clear_bindings(stmt.get());
-        sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(node.id));
-        sqlite3_bind_blob(stmt.get(), 2, node_blob.data(), static_cast<int>(node_blob.size()),
-                          SQLITE_TRANSIENT);
+        rc = sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(node.id));
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_bind_blob(stmt.get(), 2, node_blob.data(),
+                                   static_cast<int>(node_blob.size()), SQLITE_TRANSIENT);
+        }
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW node %llu: %s",
+                                         static_cast<unsigned long long>(node.id),
+                                         sqlite3_errmsg(db));
+            return rc;
+        }
 
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
@@ -923,7 +962,12 @@ load_hnsw_nodes_incremental(sqlite3* db, const char* schema, const char* table,
         throw std::runtime_error("Failed to prepare incremental load");
     }
     auto stmt = detail::make_stmt(raw_stmt);
-    sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(last_saved_id));
+    rc = sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(last_saved_id));
+    if (rc != SQLITE_OK) {
+        if (pzErr)
+            *pzErr = sqlite3_mprintf("Failed to bind incremental load: %s", sqlite3_errmsg(db));
+        throw std::runtime_error("Failed to bind incremental load");
+    }
 
     std::unordered_map<size_t, HNSWNode<T>> new_nodes;
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
@@ -1025,8 +1069,13 @@ int save_hnsw_checkpoint(sqlite3* db, const char* schema, const char* table,
         }
         auto stmt = detail::make_stmt(raw_stmt);
         auto config_blob = serialize_hnsw_config<T, Metric>(index.config());
-        sqlite3_bind_blob(stmt.get(), 1, config_blob.data(), static_cast<int>(config_blob.size()),
-                          SQLITE_TRANSIENT);
+        rc = sqlite3_bind_blob(stmt.get(), 1, config_blob.data(),
+                               static_cast<int>(config_blob.size()), SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW config: %s", sqlite3_errmsg(db));
+            return rc;
+        }
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
             if (pzErr)
@@ -1050,7 +1099,12 @@ int save_hnsw_checkpoint(sqlite3* db, const char* schema, const char* table,
         }
         auto stmt = detail::make_stmt(raw_stmt);
         uint64_t entry_data[2] = {index.entry_point(), index.max_layer()};
-        sqlite3_bind_blob(stmt.get(), 1, entry_data, sizeof(entry_data), SQLITE_TRANSIENT);
+        rc = sqlite3_bind_blob(stmt.get(), 1, entry_data, sizeof(entry_data), SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW entry point: %s", sqlite3_errmsg(db));
+            return rc;
+        }
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
             if (pzErr)
@@ -1076,8 +1130,13 @@ int save_hnsw_checkpoint(sqlite3* db, const char* schema, const char* table,
         }
         auto stmt = detail::make_stmt(raw_stmt);
         auto deleted_blob = serialize_deleted_ids(deleted_ids);
-        sqlite3_bind_blob(stmt.get(), 1, deleted_blob.data(),
-                          static_cast<int>(deleted_blob.size()), SQLITE_TRANSIENT);
+        rc = sqlite3_bind_blob(stmt.get(), 1, deleted_blob.data(),
+                               static_cast<int>(deleted_blob.size()), SQLITE_TRANSIENT);
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to bind HNSW deleted_ids: %s", sqlite3_errmsg(db));
+            return rc;
+        }
         rc = sqlite3_step(stmt.get());
         if (rc != SQLITE_DONE) {
             if (pzErr)

@@ -692,7 +692,13 @@ vec0_run_exact_query(Vec0Table* table, const Value& query_value, std::optional<s
 
     if (use_small_filter_sql) {
         for (size_t i = 0; i < small_filter_ids.size(); ++i) {
-            sqlite3_bind_int64(stmt.get(), static_cast<int>(i + 1), small_filter_ids[i]);
+            rc = sqlite3_bind_int64(stmt.get(), static_cast<int>(i + 1), small_filter_ids[i]);
+            if (rc != SQLITE_OK) {
+                return err<std::vector<std::pair<int64_t, float>>>(Error::sqlite_error(
+                    std::string("Failed to bind rowid filter for exact query: ") +
+                        sqlite3_errmsg(table->db),
+                    rc));
+            }
         }
     }
 
@@ -1678,7 +1684,13 @@ inline int vec0Column(sqlite3_vtab_cursor* pCursor, sqlite3_context* ctx, int co
                 }
                 sqlite3_stmt* stmt = cursor->table->stmt_select_embedding;
                 StatementUse stmt_guard(stmt);
-                sqlite3_bind_int64(stmt, 1, cursor->current_rowid);
+                rc = sqlite3_bind_int64(stmt, 1, cursor->current_rowid);
+                if (rc != SQLITE_OK) {
+                    std::string msg = std::string("vec0 column bind failed: ") +
+                                      sqlite3_errmsg(cursor->table->db);
+                    sqlite3_result_error(ctx, msg.c_str(), -1);
+                    return vec0_set_error(cursor->table, msg, rc);
+                }
                 rc = sqlite3_step(stmt);
                 if (rc == SQLITE_ROW) {
                     const void* blob = sqlite3_column_blob(stmt, 0);
