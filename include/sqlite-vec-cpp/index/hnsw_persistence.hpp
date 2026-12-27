@@ -85,28 +85,32 @@ inline StmtPtr make_stmt(sqlite3_stmt* s = nullptr) noexcept {
 
 struct ScopedSavepoint {
     sqlite3* db = nullptr;
-    const char* name = nullptr;
+    std::string begin_sql_;
+    std::string rollback_sql_;
+    std::string release_sql_;
     bool active = false;
 
-    ScopedSavepoint(sqlite3* db_in, const char* sp_name) noexcept : db(db_in), name(sp_name) {}
+    ScopedSavepoint(sqlite3* db_in, const char* sp_name)
+        : db(db_in),
+          begin_sql_(std::string("SAVEPOINT ") + sp_name),
+          rollback_sql_(std::string("ROLLBACK TO SAVEPOINT ") + sp_name),
+          release_sql_(std::string("RELEASE SAVEPOINT ") + sp_name) {}
     ScopedSavepoint(const ScopedSavepoint&) = delete;
     ScopedSavepoint& operator=(const ScopedSavepoint&) = delete;
 
-    int begin() {
-        std::string sql = std::string("SAVEPOINT ") + name;
-        int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+    int begin() noexcept {
+        int rc = sqlite3_exec(db, begin_sql_.c_str(), nullptr, nullptr, nullptr);
         if (rc == SQLITE_OK) {
             active = true;
         }
         return rc;
     }
 
-    int commit() {
+    int commit() noexcept {
         if (!active) {
             return SQLITE_OK;
         }
-        std::string sql = std::string("RELEASE SAVEPOINT ") + name;
-        int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+        int rc = sqlite3_exec(db, release_sql_.c_str(), nullptr, nullptr, nullptr);
         if (rc == SQLITE_OK) {
             active = false;
         }
@@ -117,10 +121,8 @@ struct ScopedSavepoint {
         if (!active) {
             return;
         }
-        std::string rb = std::string("ROLLBACK TO SAVEPOINT ") + name;
-        sqlite3_exec(db, rb.c_str(), nullptr, nullptr, nullptr);
-        std::string rel = std::string("RELEASE SAVEPOINT ") + name;
-        sqlite3_exec(db, rel.c_str(), nullptr, nullptr, nullptr);
+        sqlite3_exec(db, rollback_sql_.c_str(), nullptr, nullptr, nullptr);
+        sqlite3_exec(db, release_sql_.c_str(), nullptr, nullptr, nullptr);
         active = false;
     }
 
@@ -753,23 +755,36 @@ HNSWIndex<T, Metric> load_hnsw_index(sqlite3* db, const char* schema, const char
         }
     }
 
-    // Try to load deleted IDs (optional - may not exist in old saved indexes)
+    // Load deleted IDs (optional row - absent means no deletions, but errors/corrupt values fail)
     std::unordered_set<size_t> deleted_ids;
     {
         std::string deleted_sql = "SELECT value FROM " + meta_table + " WHERE key='deleted_ids'";
         sqlite3_stmt* raw_stmt = nullptr;
         int rc = sqlite3_prepare_v2(db, deleted_sql.c_str(), -1, &raw_stmt, nullptr);
-        if (rc == SQLITE_OK) {
-            auto stmt = detail::make_stmt(raw_stmt);
-            rc = sqlite3_step(stmt.get());
-            if (rc == SQLITE_ROW) {
-                const void* deleted_blob = sqlite3_column_blob(stmt.get(), 0);
-                int deleted_size = sqlite3_column_bytes(stmt.get(), 0);
-                if (deleted_blob && deleted_size > 0) {
-                    deleted_ids =
-                        deserialize_deleted_ids(deleted_blob, static_cast<size_t>(deleted_size));
-                }
+        if (rc != SQLITE_OK) {
+            if (pzErr)
+                *pzErr = sqlite3_mprintf("Failed to prepare deleted_ids load: %s",
+                                         sqlite3_errmsg(db));
+            throw std::runtime_error("Failed to prepare deleted_ids load");
+        }
+        auto stmt = detail::make_stmt(raw_stmt);
+        rc = sqlite3_step(stmt.get());
+        if (rc == SQLITE_ROW) {
+            const int col_type = sqlite3_column_type(stmt.get(), 0);
+            const void* deleted_blob = sqlite3_column_blob(stmt.get(), 0);
+            const int deleted_size = sqlite3_column_bytes(stmt.get(), 0);
+            if (col_type != SQLITE_BLOB || !deleted_blob || deleted_size <= 0) {
+                if (pzErr)
+                    *pzErr = sqlite3_mprintf("Invalid deleted_ids metadata blob");
+                throw std::runtime_error("Invalid deleted_ids metadata blob");
             }
+            deleted_ids =
+                deserialize_deleted_ids(deleted_blob, static_cast<size_t>(deleted_size));
+        } else if (rc != SQLITE_DONE) {
+            if (pzErr)
+                *pzErr =
+                    sqlite3_mprintf("Failed to load HNSW deleted_ids: %s", sqlite3_errmsg(db));
+            throw std::runtime_error("Failed to load HNSW deleted_ids");
         }
     }
 

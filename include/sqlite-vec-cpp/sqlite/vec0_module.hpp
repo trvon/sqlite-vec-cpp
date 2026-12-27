@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -157,6 +158,7 @@ struct Vec0Table {
     bool use_shadow_tables = true;
     std::shared_ptr<Vec0AnnIndex> ann_index;
     bool ann_ready = false;
+    int64_t ann_data_version = -1;
     index::QuantizationType quantization_type = index::QuantizationType::None;
     size_t quantized_rerank_factor = 4;
     std::shared_ptr<Vec0QuantizedSearch> quantized_search;
@@ -172,6 +174,7 @@ struct Vec0Table {
     sqlite3_stmt* stmt_insert_with_rowid = nullptr;
     sqlite3_stmt* stmt_insert_auto_rowid = nullptr;
     sqlite3_stmt* stmt_update = nullptr;
+    sqlite3_stmt* stmt_data_version = nullptr;
 
     Vec0Table() = default;
 
@@ -190,6 +193,7 @@ struct Vec0Table {
         fin(stmt_insert_with_rowid);
         fin(stmt_insert_auto_rowid);
         fin(stmt_update);
+        fin(stmt_data_version);
     }
 
     int prepare_cached_stmt_locked(const std::unique_lock<std::mutex>&, sqlite3_stmt*& slot,
@@ -275,11 +279,33 @@ inline std::string vec0_vectors_table_name(const Vec0Table& table) {
     return vec0_shadow_table_name(table.schema_name, table.table_name, "_vectors");
 }
 
+inline int64_t vec0_query_data_version(Vec0Table* table) {
+    std::unique_lock<std::mutex> lock(table->stmt_mutex);
+    if (!table->stmt_data_version) {
+        std::string sql = "PRAGMA " + quote_ident(table->schema_name) + ".data_version";
+        int prep_rc = table->prepare_cached_stmt_locked(lock, table->stmt_data_version, sql);
+        if (prep_rc != SQLITE_OK || !table->stmt_data_version) {
+            return -1;
+        }
+    } else {
+        sqlite3_reset(table->stmt_data_version);
+        sqlite3_clear_bindings(table->stmt_data_version);
+    }
+    sqlite3_stmt* stmt = table->stmt_data_version;
+    StatementUse stmt_guard(stmt);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        return sqlite3_column_int64(stmt, 0);
+    }
+    return -1;
+}
+
 inline void vec0_invalidate_ann_index(Vec0Table* table) {
     std::lock_guard<std::mutex> lock(table->ann_mutex);
     table->quantized_search.reset();
     table->ann_index.reset();
     table->ann_ready = false;
+    table->ann_data_version = -1;
 }
 
 inline void vec0_set_quantization(Vec0Table* table, index::QuantizationType type,
@@ -305,6 +331,7 @@ inline void vec0_ann_on_delete(Vec0Table* table, int64_t old_rowid) {
         table->quantized_search.reset();
         table->ann_index.reset();
         table->ann_ready = false;
+        table->ann_data_version = -1;
     }
 }
 
@@ -333,6 +360,7 @@ inline void vec0_ann_on_insert(Vec0Table* table, int64_t new_rowid, const void* 
         table->quantized_search.reset();
         table->ann_index.reset();
         table->ann_ready = false;
+        table->ann_data_version = -1;
     }
 }
 
@@ -366,14 +394,22 @@ inline void vec0_ann_on_update(Vec0Table* table, int64_t old_rowid, int64_t new_
         table->quantized_search.reset();
         table->ann_index.reset();
         table->ann_ready = false;
+        table->ann_data_version = -1;
     }
 }
 
 inline Result<std::shared_ptr<Vec0AnnIndex>> vec0_ensure_ann_index(Vec0Table* table) {
+    const int64_t current_dv = vec0_query_data_version(table);
     std::lock_guard<std::mutex> lock(table->ann_mutex);
-    if (table->ann_ready && table->ann_index) {
+    if (table->ann_ready && table->ann_index && current_dv >= 0 &&
+        table->ann_data_version == current_dv) {
         return Result<std::shared_ptr<Vec0AnnIndex>>(table->ann_index);
     }
+
+    table->quantized_search.reset();
+    table->ann_index.reset();
+    table->ann_ready = false;
+    table->ann_data_version = -1;
 
     const std::string vectors_table = vec0_vectors_table_name(*table);
 
@@ -465,16 +501,19 @@ inline Result<std::shared_ptr<Vec0AnnIndex>> vec0_ensure_ann_index(Vec0Table* ta
     }
     table->ann_index = ann_index;
     table->ann_ready = true;
+    table->ann_data_version = current_dv;
     return Result<std::shared_ptr<Vec0AnnIndex>>(ann_index);
 }
 
 /// Restore a previously-built ANN index into a vec0 table (called after reopen).
 /// This avoids the O(n log n) HNSW build on every restart.
 inline void vec0_restore_ann_index(Vec0Table* table, std::shared_ptr<Vec0AnnIndex> index) {
+    const int64_t current_dv = vec0_query_data_version(table);
     std::lock_guard<std::mutex> lock(table->ann_mutex);
     table->quantized_search.reset();
     table->ann_index = std::move(index);
     table->ann_ready = true;
+    table->ann_data_version = current_dv;
 }
 
 /// Ensure a fresh quantized search wrapper is built for the current ANN index.
@@ -691,6 +730,9 @@ vec0_run_exact_query(Vec0Table* table, const Value& query_value, std::optional<s
         std::memcpy(buffer.data(), blob, static_cast<size_t>(bytes));
         const float dist_sq =
             distances::l2_squared_distance(query_span, std::span<const float>(buffer));
+        if (!std::isfinite(dist_sq)) {
+            continue;
+        }
 
         if (use_heap) {
             if (limit_k == 0) {
@@ -1735,7 +1777,12 @@ inline int vec0Update(sqlite3_vtab* pVTab, int argc, sqlite3_value** argv, sqlit
                 }
                 sqlite3_stmt* stmt = table->stmt_delete;
                 StatementUse stmt_guard(stmt);
-                sqlite3_bind_int64(stmt, 1, old_rowid);
+                rc = sqlite3_bind_int64(stmt, 1, old_rowid);
+                if (rc != SQLITE_OK) {
+                    return vec0_set_error(
+                        table,
+                        std::string("vec0 delete bind failed: ") + sqlite3_errmsg(table->db), rc);
+                }
                 rc = sqlite3_step(stmt);
                 if (rc != SQLITE_DONE) {
                     return vec0_set_error(
@@ -1809,6 +1856,17 @@ inline int vec0Update(sqlite3_vtab* pVTab, int argc, sqlite3_value** argv, sqlit
                                                      std::to_string(table->dimensions) + ", got " +
                                                      std::to_string(dimensions));
                 }
+
+                const auto* raw_bytes = static_cast<const unsigned char*>(blob);
+                for (std::size_t i = 0; i < dimensions; ++i) {
+                    float v = 0.0f;
+                    std::memcpy(&v, raw_bytes + i * sizeof(float), sizeof(float));
+                    if (!std::isfinite(v)) {
+                        return vec0_set_error(
+                            table, "vec0 embeddings must contain only finite float32 values",
+                            SQLITE_CONSTRAINT);
+                    }
+                }
             } else {
                 return vec0_set_error(table, "vec0 embeddings must be non-empty BLOB or TEXT",
                                       SQLITE_MISMATCH);
@@ -1845,9 +1903,24 @@ inline int vec0Update(sqlite3_vtab* pVTab, int argc, sqlite3_value** argv, sqlit
                     StatementUse stmt_guard(stmt);
                     int bind_idx = 1;
                     if (explicit_rowid) {
-                        sqlite3_bind_int64(stmt, bind_idx++, new_rowid);
+                        int bind_rc = sqlite3_bind_int64(stmt, bind_idx++, new_rowid);
+                        if (bind_rc != SQLITE_OK) {
+                            return vec0_set_error(
+                                table,
+                                std::string("vec0 insert bind rowid failed: ") +
+                                    sqlite3_errmsg(table->db),
+                                bind_rc);
+                        }
                     }
-                    sqlite3_bind_blob(stmt, bind_idx, blob, bytes, SQLITE_TRANSIENT);
+                    int bind_rc =
+                        sqlite3_bind_blob(stmt, bind_idx, blob, bytes, SQLITE_TRANSIENT);
+                    if (bind_rc != SQLITE_OK) {
+                        return vec0_set_error(
+                            table,
+                            std::string("vec0 insert bind blob failed: ") +
+                                sqlite3_errmsg(table->db),
+                            bind_rc);
+                    }
 
                     int rc = sqlite3_step(stmt);
                     if (rc != SQLITE_DONE) {
@@ -1884,9 +1957,19 @@ inline int vec0Update(sqlite3_vtab* pVTab, int argc, sqlite3_value** argv, sqlit
 
                     sqlite3_stmt* stmt = table->stmt_update;
                     StatementUse stmt_guard(stmt);
-                    sqlite3_bind_int64(stmt, 1, new_rowid);
-                    sqlite3_bind_blob(stmt, 2, blob, bytes, SQLITE_TRANSIENT);
-                    sqlite3_bind_int64(stmt, 3, old_rowid);
+                    int bind_rc = sqlite3_bind_int64(stmt, 1, new_rowid);
+                    if (bind_rc == SQLITE_OK) {
+                        bind_rc = sqlite3_bind_blob(stmt, 2, blob, bytes, SQLITE_TRANSIENT);
+                    }
+                    if (bind_rc == SQLITE_OK) {
+                        bind_rc = sqlite3_bind_int64(stmt, 3, old_rowid);
+                    }
+                    if (bind_rc != SQLITE_OK) {
+                        return vec0_set_error(
+                            table,
+                            std::string("vec0 update bind failed: ") + sqlite3_errmsg(table->db),
+                            bind_rc);
+                    }
 
                     int rc = sqlite3_step(stmt);
                     if (rc != SQLITE_DONE) {

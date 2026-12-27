@@ -312,6 +312,106 @@ void test_c_api_unaligned_and_invalid_blobs() {
     std::cout << "  ✓ C-API handles unaligned blobs safely and rejects invalid sizes" << std::endl;
 }
 
+void test_nonfinite_blob_rejection_and_exact_search_exclusion() {
+    std::cout << "Overflow 7: NaN/Inf BLOB insert rejection & exact search exclusion..."
+              << std::endl;
+
+    sqlite3* db = open_db();
+    CHECK(exec(db, "CREATE VIRTUAL TABLE t USING vec0(embedding float[4])") == SQLITE_OK);
+
+    auto try_insert_blob = [&](int64_t rowid, const std::vector<float>& vals) {
+        sqlite3_stmt* stmt = nullptr;
+        int rc = sqlite3_prepare_v2(db, "INSERT INTO t(rowid, embedding) VALUES (?, ?)", -1, &stmt,
+                                    nullptr);
+        CHECK(rc == SQLITE_OK);
+        sqlite3_bind_int64(stmt, 1, rowid);
+        sqlite3_bind_blob(stmt, 2, vals.data(), static_cast<int>(vals.size() * sizeof(float)),
+                          SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        return rc;
+    };
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    // Non-finite BLOB inserts must be rejected
+    CHECK(try_insert_blob(1, {1.0f, qnan, 0.0f, 0.0f}) != SQLITE_DONE);
+    CHECK(try_insert_blob(2, {1.0f, pinf, 0.0f, 0.0f}) != SQLITE_DONE);
+    CHECK(try_insert_blob(3, {1.0f, ninf, 0.0f, 0.0f}) != SQLITE_DONE);
+
+    // Insert a normal finite row (rowid 10) and a huge finite row whose L2^2 overflows float (rowid 11)
+    CHECK(try_insert_blob(10, {1.0f, 0.0f, 0.0f, 0.0f}) == SQLITE_DONE);
+    CHECK(try_insert_blob(11, {-1e20f, 0.0f, 0.0f, 0.0f}) == SQLITE_DONE);
+
+    // Directly inject a NaN row into shadow table _vectors (rowid 12)
+    {
+        std::vector<float> nan_vec = {qnan, 0.0f, 0.0f, 0.0f};
+        sqlite3_stmt* stmt = nullptr;
+        int rc = sqlite3_prepare_v2(
+            db, "INSERT INTO t_vectors(rowid, embedding) VALUES (12, ?)", -1, &stmt, nullptr);
+        CHECK(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, nan_vec.data(), static_cast<int>(nan_vec.size() * sizeof(float)),
+                          SQLITE_TRANSIENT);
+        CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+    }
+
+    // Query with [1, 0, 0, 0]:
+    // - rowid 10 = [1,0,0,0]: dist_sq = 0 (finite)
+    // - rowid 11 = [-1e20,0,0,0]: dist_sq = (1e20 + 1)^2 > FLT_MAX -> +Inf (excluded)
+    // - rowid 12 = [NaN,0,0,0]: dist_sq = NaN (excluded, never clamped to 0.0f)
+    const std::vector<float> finite_query = {1.0f, 0.0f, 0.0f, 0.0f};
+
+    // 1) Bounded exact search (rowid >= 1 forces exact path; k = 5 uses bounded heap)
+    {
+        sqlite3_stmt* stmt = nullptr;
+        int rc = sqlite3_prepare_v2(
+            db,
+            "SELECT rowid, distance FROM t WHERE embedding MATCH ? AND rowid >= 1 AND k = 5",
+            -1, &stmt, nullptr);
+        CHECK(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, finite_query.data(),
+                          static_cast<int>(finite_query.size() * sizeof(float)), SQLITE_TRANSIENT);
+        std::vector<int64_t> rowids;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            rowids.push_back(sqlite3_column_int64(stmt, 0));
+            double d = sqlite3_column_double(stmt, 1);
+            CHECK(std::isfinite(d));
+        }
+        CHECK(rc == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        CHECK(rowids.size() == 1);
+        CHECK(rowids[0] == 10);
+    }
+
+    // 2) Unbounded exact search (no k -> uses unbounded_results path)
+    {
+        sqlite3_stmt* stmt = nullptr;
+        int rc = sqlite3_prepare_v2(
+            db, "SELECT rowid, distance FROM t WHERE embedding MATCH ? AND rowid >= 1", -1, &stmt,
+            nullptr);
+        CHECK(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, finite_query.data(),
+                          static_cast<int>(finite_query.size() * sizeof(float)), SQLITE_TRANSIENT);
+        std::vector<int64_t> rowids;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            rowids.push_back(sqlite3_column_int64(stmt, 0));
+            double d = sqlite3_column_double(stmt, 1);
+            CHECK(std::isfinite(d));
+        }
+        CHECK(rc == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+        CHECK(rowids.size() == 1);
+        CHECK(rowids[0] == 10);
+    }
+
+    sqlite3_close(db);
+    std::cout << "  ✓ NaN/Inf BLOBs rejected; NaN/overflow _vectors rows excluded in exact search"
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -323,6 +423,7 @@ int main() {
     test_corrupt_stored_vector_row();
     test_vec_clamp_and_json_parser_bounds();
     test_c_api_unaligned_and_invalid_blobs();
+    test_nonfinite_blob_rejection_and_exact_search_exclusion();
 
     std::cout << "=== All overflow tests passed ===" << std::endl;
     return 0;

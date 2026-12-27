@@ -9,10 +9,12 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -360,6 +362,72 @@ void test_concurrent_readers_writer_and_xcolumn() {
     std::cout << "  ✓ concurrent readers + writer + xColumn completed cleanly" << std::endl;
 }
 
+void test_cross_connection_ann_cache_consistency() {
+    std::cout << "Test 4: Cross-connection ANN cache consistency via PRAGMA data_version..."
+              << std::endl;
+
+    namespace fs = std::filesystem;
+    const auto unique_tag =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path db_path =
+        fs::temp_directory_path() / ("vec0_cross_conn_" + std::to_string(unique_tag) + ".db");
+    auto cleanup = [&]() {
+        std::error_code ec;
+        fs::remove(db_path, ec);
+        fs::remove(db_path.string() + "-wal", ec);
+        fs::remove(db_path.string() + "-shm", ec);
+        fs::remove(db_path.string() + "-journal", ec);
+    };
+    cleanup();
+
+    auto open_file_db = [&]() {
+        sqlite3* db = nullptr;
+        int rc = sqlite3_open_v2(
+            db_path.c_str(), &db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+        CHECK(rc == SQLITE_OK);
+        sqlite3_busy_timeout(db, 5000);
+        char* err = nullptr;
+        rc = sqlite3_vec_init(db, &err, nullptr);
+        CHECK(rc == SQLITE_OK);
+        sqlite3_free(err);
+        return db;
+    };
+
+    sqlite3* conn_a = open_file_db();
+    sqlite3* conn_b = open_file_db();
+
+    exec_ok(conn_a, "CREATE VIRTUAL TABLE vecs USING vec0(embedding float[4])");
+
+    // Conn A inserts row 1 & warms ANN cache
+    insert_vec(conn_a, 1, {1.0f, 0.0f, 0.0f, 0.0f});
+    auto r1 = query_ann_rowids(conn_a, {1.0f, 0.0f, 0.0f, 0.0f}, 5);
+    CHECK(r1 == std::set<int64_t>{1});
+
+    // Conn B deletes row 1 & commits
+    exec_ok(conn_b, "BEGIN IMMEDIATE");
+    exec_ok(conn_b, "DELETE FROM vecs WHERE rowid = 1");
+    exec_ok(conn_b, "COMMIT");
+
+    // Conn A repeats ANN query: must detect data_version change and NOT return row 1
+    auto r2 = query_ann_rowids(conn_a, {1.0f, 0.0f, 0.0f, 0.0f}, 5);
+    CHECK(r2.empty());
+
+    // Conn B inserts row 2 & commits
+    exec_ok(conn_b, "BEGIN IMMEDIATE");
+    insert_vec(conn_b, 2, {1.0f, 0.0f, 0.0f, 0.0f});
+    exec_ok(conn_b, "COMMIT");
+
+    // Conn A repeats ANN query: must see row 2
+    auto r3 = query_ann_rowids(conn_a, {1.0f, 0.0f, 0.0f, 0.0f}, 5);
+    CHECK(r3 == std::set<int64_t>{2});
+
+    sqlite3_close(conn_b);
+    sqlite3_close(conn_a);
+    cleanup();
+    std::cout << "  ✓ cross-connection DELETE and INSERT reflected in ANN cache" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -368,6 +436,7 @@ int main() {
     test_transaction_insert_rollback();
     test_savepoint_delete_and_update_rollback_to();
     test_concurrent_readers_writer_and_xcolumn();
+    test_cross_connection_ann_cache_consistency();
 
     std::cout << "=== All concurrency & rollback tests passed ===" << std::endl;
     return 0;
