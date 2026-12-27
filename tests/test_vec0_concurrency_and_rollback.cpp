@@ -382,8 +382,9 @@ void test_cross_connection_ann_cache_consistency() {
 
     auto open_file_db = [&]() {
         sqlite3* db = nullptr;
+        const std::string path_str = db_path.string();
         int rc = sqlite3_open_v2(
-            db_path.c_str(), &db,
+            path_str.c_str(), &db,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
         CHECK(rc == SQLITE_OK);
         sqlite3_busy_timeout(db, 5000);
