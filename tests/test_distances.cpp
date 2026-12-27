@@ -233,26 +233,29 @@ void test_simd_consistency() {
         cosine_distance_float(std::span<const float>(a), std::span<const float>(b));
     float ip_scalar =
         inner_product_distance_float(std::span<const float>(a), std::span<const float>(b));
+    (void)l2_scalar;
+    (void)cosine_scalar;
+    (void)ip_scalar;
 
 #ifdef SQLITE_VEC_ENABLE_AVX
     float l2_avx =
-        simd::l2_distance_float_avx(std::span<const float>(a), std::span<const float>(b));
-    float cosine_avx =
-        simd::cosine_distance_float_avx(std::span<const float>(a), std::span<const float>(b));
-    float ip_avx =
-        simd::inner_product_float_avx(std::span<const float>(a), std::span<const float>(b));
+        distances::simd::l2_distance_float_avx(std::span<const float>(a), std::span<const float>(b));
+    float cosine_avx = distances::simd::cosine_distance_float_avx(std::span<const float>(a),
+                                                                  std::span<const float>(b));
+    float ip_avx = distances::simd::inner_product_float_avx(std::span<const float>(a),
+                                                            std::span<const float>(b));
     assert(approx_equal(l2_scalar, l2_avx, 1e-4f));
     assert(approx_equal(cosine_scalar, cosine_avx, 1e-4f));
     assert(approx_equal(ip_scalar, ip_avx, 1e-4f));
 #endif
 
 #ifdef SQLITE_VEC_ENABLE_NEON
-    float l2_neon =
-        simd::l2_distance_float_neon(std::span<const float>(a), std::span<const float>(b));
-    float cosine_neon =
-        simd::cosine_distance_float_neon(std::span<const float>(a), std::span<const float>(b));
-    float ip_neon =
-        simd::inner_product_float_neon(std::span<const float>(a), std::span<const float>(b));
+    float l2_neon = distances::simd::l2_distance_float_neon(std::span<const float>(a),
+                                                            std::span<const float>(b));
+    float cosine_neon = distances::simd::cosine_distance_float_neon(std::span<const float>(a),
+                                                                    std::span<const float>(b));
+    float ip_neon = distances::simd::inner_product_float_neon(std::span<const float>(a),
+                                                              std::span<const float>(b));
     assert(approx_equal(l2_scalar, l2_neon, 1e-4f));
     assert(approx_equal(cosine_scalar, cosine_neon, 1e-4f));
     assert(approx_equal(ip_scalar, ip_neon, 1e-4f));
@@ -410,6 +413,215 @@ void test_cosine_clamp_and_extreme_magnitudes() {
     std::cout << "  ✓ cosine clamp and extreme magnitudes passed" << std::endl;
 }
 
+void test_int8_dot_and_l2_parity() {
+    std::cout << "Testing dot_i8, dot4_i8, and int8 L2 parity across dims..." << std::endl;
+
+    const std::vector<std::size_t> dims = {0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 100, 384, 768, 1024};
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int> dist(-127, 127);
+
+    auto scalar_dot_i8 = [](const std::int8_t* a, const std::int8_t* b,
+                            std::size_t n) -> std::int64_t {
+        std::int64_t sum = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            sum += static_cast<std::int64_t>(a[i]) * static_cast<std::int64_t>(b[i]);
+        }
+        return sum;
+    };
+
+    auto scalar_l2_sq_i8 = [](const std::int8_t* a, const std::int8_t* b,
+                              std::size_t n) -> float {
+        std::int64_t sum = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::int64_t diff =
+                static_cast<std::int64_t>(a[i]) - static_cast<std::int64_t>(b[i]);
+            sum += diff * diff;
+        }
+        return static_cast<float>(sum);
+    };
+
+    for (const std::size_t dim : dims) {
+        std::vector<std::int8_t> q(dim), d0(dim), d1(dim), d2(dim), d3(dim);
+        for (std::size_t i = 0; i < dim; ++i) {
+            q[i] = static_cast<std::int8_t>(dist(rng));
+            d0[i] = static_cast<std::int8_t>(dist(rng));
+            d1[i] = static_cast<std::int8_t>(dist(rng));
+            d2[i] = static_cast<std::int8_t>(dist(rng));
+            d3[i] = static_cast<std::int8_t>(dist(rng));
+        }
+
+        // Random values in [-127, 127]: exact int64_t parity for dot_i8 and dot4_i8
+        const std::int64_t got_dot = sqlite_vec_cpp::simd::dot_i8(q.data(), d0.data(), dim);
+        const std::int64_t ref_dot = scalar_dot_i8(q.data(), d0.data(), dim);
+        assert(got_dot == ref_dot);
+
+        std::int64_t got_dot4[4] = {1, 2, 3, 4};
+        sqlite_vec_cpp::simd::dot4_i8(q.data(), d0.data(), d1.data(), d2.data(), d3.data(), dim,
+                                      got_dot4);
+        assert(got_dot4[0] == scalar_dot_i8(q.data(), d0.data(), dim));
+        assert(got_dot4[1] == scalar_dot_i8(q.data(), d1.data(), dim));
+        assert(got_dot4[2] == scalar_dot_i8(q.data(), d2.data(), dim));
+        assert(got_dot4[3] == scalar_dot_i8(q.data(), d3.data(), dim));
+
+        // Single int8 L2 squared and L2 distance dispatch vs scalar
+        const float got_l2_sq =
+            l2_squared_distance(std::span<const std::int8_t>(q), std::span<const std::int8_t>(d0));
+        const float ref_l2_sq = scalar_l2_sq_i8(q.data(), d0.data(), dim);
+        assert(std::abs(got_l2_sq - ref_l2_sq) <= 1e-5f * std::max(1.0f, ref_l2_sq));
+
+        const float got_l2 =
+            l2_distance(std::span<const std::int8_t>(q), std::span<const std::int8_t>(d0));
+        assert(std::abs(got_l2 - std::sqrt(ref_l2_sq)) <= 1e-4f * std::max(1.0f, got_l2));
+
+        // 4x int8 L2 squared distance vs scalar
+        float got_l2_4x[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        l2_squared_distance_4x_i8(q.data(), d0.data(), d1.data(), d2.data(), d3.data(), dim,
+                                  got_l2_4x);
+        const std::int8_t* ds[4] = {d0.data(), d1.data(), d2.data(), d3.data()};
+        for (int k = 0; k < 4; ++k) {
+            const float ref = scalar_l2_sq_i8(q.data(), ds[k], dim);
+            assert(std::abs(got_l2_4x[k] - ref) <= 1e-5f * std::max(1.0f, ref));
+        }
+
+        // Extremes test: all +127 and all -127 (and alternating signs)
+        std::vector<std::int8_t> pos(dim, 127);
+        std::vector<std::int8_t> neg(dim, -127);
+        std::vector<std::int8_t> alt(dim);
+        for (std::size_t i = 0; i < dim; ++i) {
+            alt[i] = (i % 2 == 0) ? static_cast<std::int8_t>(127) : static_cast<std::int8_t>(-127);
+        }
+
+        assert(sqlite_vec_cpp::simd::dot_i8(pos.data(), neg.data(), dim) ==
+               scalar_dot_i8(pos.data(), neg.data(), dim));
+        assert(sqlite_vec_cpp::simd::dot_i8(neg.data(), neg.data(), dim) ==
+               scalar_dot_i8(neg.data(), neg.data(), dim));
+        assert(sqlite_vec_cpp::simd::dot_i8(alt.data(), neg.data(), dim) ==
+               scalar_dot_i8(alt.data(), neg.data(), dim));
+
+        sqlite_vec_cpp::simd::dot4_i8(neg.data(), pos.data(), neg.data(), alt.data(), d0.data(),
+                                      dim, got_dot4);
+        assert(got_dot4[0] == scalar_dot_i8(neg.data(), pos.data(), dim));
+        assert(got_dot4[1] == scalar_dot_i8(neg.data(), neg.data(), dim));
+        assert(got_dot4[2] == scalar_dot_i8(neg.data(), alt.data(), dim));
+        assert(got_dot4[3] == scalar_dot_i8(neg.data(), d0.data(), dim));
+
+        l2_squared_distance_4x_i8(pos.data(), neg.data(), pos.data(), alt.data(), d0.data(), dim,
+                                  got_l2_4x);
+        const std::int8_t* ext_ds[4] = {neg.data(), pos.data(), alt.data(), d0.data()};
+        for (int k = 0; k < 4; ++k) {
+            const float ref = scalar_l2_sq_i8(pos.data(), ext_ds[k], dim);
+            assert(std::abs(got_l2_4x[k] - ref) <= 1e-5f * std::max(1.0f, ref));
+        }
+    }
+
+    // Null pointer safety
+    assert(sqlite_vec_cpp::simd::dot_i8(nullptr, nullptr, 16) == 0);
+    std::int64_t null_dot4[4] = {9, 9, 9, 9};
+    sqlite_vec_cpp::simd::dot4_i8(nullptr, nullptr, nullptr, nullptr, nullptr, 16, null_dot4);
+    assert(null_dot4[0] == 0 && null_dot4[1] == 0 && null_dot4[2] == 0 && null_dot4[3] == 0);
+
+    std::cout << "  ✓ int8 dot_i8, dot4_i8, and L2 parity tests passed!" << std::endl;
+}
+
+void test_int8_overflow_boundaries() {
+    std::cout << "Testing int8 L2 and dot overflow boundaries (dims 33024..131073)..." << std::endl;
+
+    const std::vector<std::size_t> dims = {33024, 33025, 33040, 131071, 131072, 131073};
+    for (const std::size_t dim : dims) {
+        std::vector<std::int8_t> neg128(dim, static_cast<std::int8_t>(-128));
+        std::vector<std::int8_t> pos127(dim, static_cast<std::int8_t>(127));
+        std::vector<std::int8_t> zeros(dim, static_cast<std::int8_t>(0));
+
+        // B1: (-128 - 127)^2 = 65025 per dim; at dim >= 33025, dim * 65025 > INT32_MAX
+        const std::int64_t expected_l2_sq_i64 = static_cast<std::int64_t>(dim) * 65025LL;
+        const float expected_l2_sq = static_cast<float>(expected_l2_sq_i64);
+        const float expected_l2_sq_zero =
+            static_cast<float>(static_cast<std::int64_t>(dim) * 16384LL);
+
+        const float got_l2_sq = l2_squared_distance(std::span<const std::int8_t>(neg128),
+                                                    std::span<const std::int8_t>(pos127));
+        assert(std::isfinite(got_l2_sq) && got_l2_sq > 0.0f);
+        assert(got_l2_sq == expected_l2_sq);
+
+        const float got_l2 = l2_distance(std::span<const std::int8_t>(neg128),
+                                         std::span<const std::int8_t>(pos127));
+        const float expected_l2 = std::sqrt(expected_l2_sq);
+        assert(std::isfinite(got_l2) && got_l2 > 0.0f);
+        assert(std::abs(got_l2 - expected_l2) <= 1e-5f * expected_l2);
+
+        float got_l2_4x[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        l2_squared_distance_4x_i8(neg128.data(), pos127.data(), pos127.data(), neg128.data(),
+                                  zeros.data(), dim, got_l2_4x);
+        assert(got_l2_4x[0] == expected_l2_sq && got_l2_4x[0] > 0.0f);
+        assert(got_l2_4x[1] == expected_l2_sq && got_l2_4x[1] > 0.0f);
+        assert(got_l2_4x[2] == 0.0f);
+        assert(got_l2_4x[3] == expected_l2_sq_zero && got_l2_4x[3] > 0.0f);
+
+        // B2: (-128) * (-128) = 16384 per dim; at dim >= 131072, dim * 16384 > INT32_MAX
+        const std::int64_t expected_dot_pp = static_cast<std::int64_t>(dim) * 16384LL;
+        const std::int64_t expected_dot_np = static_cast<std::int64_t>(dim) * (-16256LL);
+
+        const std::int64_t got_dot =
+            sqlite_vec_cpp::simd::dot_i8(neg128.data(), neg128.data(), dim);
+        assert(got_dot > 0 && got_dot == expected_dot_pp);
+
+        std::int64_t got_dot4[4] = {-1, -1, -1, -1};
+        sqlite_vec_cpp::simd::dot4_i8(neg128.data(), neg128.data(), pos127.data(), neg128.data(),
+                                      zeros.data(), dim, got_dot4);
+        assert(got_dot4[0] == expected_dot_pp && got_dot4[0] > 0);
+        assert(got_dot4[1] == expected_dot_np && got_dot4[1] < 0);
+        assert(got_dot4[2] == expected_dot_pp && got_dot4[2] > 0);
+        assert(got_dot4[3] == 0);
+
+        const float got_ip = inner_product_distance(std::span<const std::int8_t>(neg128),
+                                                    std::span<const std::int8_t>(neg128));
+        const float expected_ip = 1.0f - static_cast<float>(expected_dot_pp);
+        assert(std::isfinite(got_ip) && got_ip < 0.0f);
+        assert(got_ip == expected_ip);
+    }
+
+    std::cout << "  ✓ int8 overflow-boundary tests passed!" << std::endl;
+}
+
+void test_float_4x_parity() {
+    std::cout << "Testing float l2_squared_distance_4x and inner_product_4x parity..." << std::endl;
+
+    const std::vector<std::size_t> dims = {0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 100, 384, 768, 1024};
+    std::mt19937 rng(9876);
+    std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+
+    for (const std::size_t dim : dims) {
+        std::vector<float> q(dim), d0(dim), d1(dim), d2(dim), d3(dim);
+        for (std::size_t i = 0; i < dim; ++i) {
+            q[i] = dist(rng);
+            d0[i] = dist(rng);
+            d1[i] = dist(rng);
+            d2[i] = dist(rng);
+            d3[i] = dist(rng);
+        }
+
+        float l2_out[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        l2_squared_distance_4x(q.data(), d0.data(), d1.data(), d2.data(), d3.data(), dim, l2_out);
+
+        float ip_out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        inner_product_4x(q.data(), d0.data(), d1.data(), d2.data(), d3.data(), dim, ip_out);
+
+        const std::vector<float>* ds[4] = {&d0, &d1, &d2, &d3};
+        for (int k = 0; k < 4; ++k) {
+            const float ref_l2 =
+                l2_squared_distance_float(std::span<const float>(q), std::span<const float>(*ds[k]));
+            const float ref_ip = inner_product_distance_float(std::span<const float>(q),
+                                                              std::span<const float>(*ds[k]));
+            const float l2_tol = 1e-4f * std::max(1.0f, std::abs(ref_l2));
+            const float ip_tol = 1e-4f * std::max(1.0f, std::abs(ref_ip));
+            assert(std::abs(l2_out[k] - ref_l2) <= l2_tol);
+            assert(std::abs(ip_out[k] - ref_ip) <= ip_tol);
+        }
+    }
+
+    std::cout << "  ✓ float 4x L2 squared and inner product parity tests passed!" << std::endl;
+}
+
 int main() {
     try {
         test_l2_distance();
@@ -423,6 +635,9 @@ int main() {
         test_float_dispatch_matches_scalar();
         test_hamming_trailing_bits_masked();
         test_cosine_clamp_and_extreme_magnitudes();
+        test_int8_dot_and_l2_parity();
+        test_int8_overflow_boundaries();
+        test_float_4x_parity();
 
         std::cout << "\nAll distance metric tests passed! ✓" << std::endl;
         return 0;

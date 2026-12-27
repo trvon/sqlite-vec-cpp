@@ -1,20 +1,155 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
 #include <execution>
 #include <numeric>
 #include <span>
+#include <type_traits>
 #include <vector>
 #include "../concepts/distance_metric.hpp"
 #include "../concepts/vector_element.hpp"
 #include "cosine.hpp"
+#include "inner_product.hpp"
 #include "l1.hpp"
 #include "l2.hpp"
 
 namespace sqlite_vec_cpp::distances::batch {
 
+/// Batch L2 squared distance: 1 query vs N database vectors (4-vector batched)
+template <concepts::VectorElement T>
+std::vector<float> batch_l2_squared(std::span<const T> query,
+                                    std::span<const std::span<const T>> database) {
+    const std::size_t n = database.size();
+    const std::size_t dim = query.size();
+    std::vector<float> out(n);
+
+    std::size_t i = 0;
+    if constexpr (std::is_same_v<T, float>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            l2_squared_distance_4x(query.data(), database[i].data(), database[i + 1].data(),
+                                   database[i + 2].data(), database[i + 3].data(), dim, &out[i]);
+        }
+    } else if constexpr (std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            l2_squared_distance_4x_i8(query.data(), database[i].data(), database[i + 1].data(),
+                                      database[i + 2].data(), database[i + 3].data(), dim, &out[i]);
+        }
+    }
+    for (; i < n; ++i) {
+        out[i] = l2_squared_distance(query, database[i]);
+    }
+    return out;
+}
+
+/// Batch L2 squared distance with contiguous database layout (4-vector batched)
+template <concepts::VectorElement T>
+std::vector<float> batch_l2_squared_contiguous(std::span<const T> query,
+                                               std::span<const T> database,
+                                               std::size_t num_vectors, std::size_t dim) {
+    assert(query.size() == dim && "Query dimension mismatch");
+    assert(database.size() == num_vectors * dim && "Database size mismatch");
+
+    std::vector<float> out(num_vectors);
+    const T* db_ptr = database.data();
+
+    std::size_t i = 0;
+    if constexpr (std::is_same_v<T, float>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            l2_squared_distance_4x(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                                   db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim, &out[i]);
+        }
+    } else if constexpr (std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            l2_squared_distance_4x_i8(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                                      db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim, &out[i]);
+        }
+    }
+    for (; i < num_vectors; ++i) {
+        out[i] = l2_squared_distance(query, database.subspan(i * dim, dim));
+    }
+    return out;
+}
+
+/// Batch inner product distance (1 - dot): 1 query vs N database vectors (4-vector batched)
+template <concepts::VectorElement T>
+std::vector<float> batch_inner_product(std::span<const T> query,
+                                       std::span<const std::span<const T>> database) {
+    const std::size_t n = database.size();
+    const std::size_t dim = query.size();
+    std::vector<float> out(n);
+
+    std::size_t i = 0;
+    if constexpr (std::is_same_v<T, float>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            inner_product_4x(query.data(), database[i].data(), database[i + 1].data(),
+                             database[i + 2].data(), database[i + 3].data(), dim, &out[i]);
+        }
+    } else if constexpr (std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            std::int64_t dots[4];
+            sqlite_vec_cpp::simd::dot4_i8(query.data(), database[i].data(), database[i + 1].data(),
+                                          database[i + 2].data(), database[i + 3].data(), dim,
+                                          dots);
+            out[i] = 1.0f - static_cast<float>(dots[0]);
+            out[i + 1] = 1.0f - static_cast<float>(dots[1]);
+            out[i + 2] = 1.0f - static_cast<float>(dots[2]);
+            out[i + 3] = 1.0f - static_cast<float>(dots[3]);
+        }
+    }
+    for (; i < n; ++i) {
+        out[i] = inner_product_distance(query, database[i]);
+    }
+    return out;
+}
+
+/// Batch inner product distance with contiguous database layout (4-vector batched)
+template <concepts::VectorElement T>
+std::vector<float> batch_inner_product_contiguous(std::span<const T> query,
+                                                  std::span<const T> database,
+                                                  std::size_t num_vectors, std::size_t dim) {
+    assert(query.size() == dim && "Query dimension mismatch");
+    assert(database.size() == num_vectors * dim && "Database size mismatch");
+
+    std::vector<float> out(num_vectors);
+    const T* db_ptr = database.data();
+
+    std::size_t i = 0;
+    if constexpr (std::is_same_v<T, float>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            inner_product_4x(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                             db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim, &out[i]);
+        }
+    } else if constexpr (std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            std::int64_t dots[4];
+            sqlite_vec_cpp::simd::dot4_i8(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                                          db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim,
+                                          dots);
+            out[i] = 1.0f - static_cast<float>(dots[0]);
+            out[i + 1] = 1.0f - static_cast<float>(dots[1]);
+            out[i + 2] = 1.0f - static_cast<float>(dots[2]);
+            out[i + 3] = 1.0f - static_cast<float>(dots[3]);
+        }
+    }
+    for (; i < num_vectors; ++i) {
+        out[i] = inner_product_distance(query, database.subspan(i * dim, dim));
+    }
+    return out;
+}
+
 /// Batch distance calculation: 1 query vs N database vectors
-/// Optimized for cache locality and instruction-level parallelism
+/// Optimized for cache locality and instruction-level parallelism (4-vector batched for L2/IP)
 ///
 /// @param query Single query vector
 /// @param database Span of database vectors (N vectors)
@@ -24,11 +159,61 @@ template <concepts::VectorElement T, concepts::DistanceMetric<T> Metric>
 std::vector<float> batch_distance(std::span<const T> query,
                                   std::span<const std::span<const T>> database,
                                   const Metric& metric = Metric{}) {
-    std::vector<float> distances(database.size());
+    const std::size_t n = database.size();
+    const std::size_t dim = query.size();
+    std::vector<float> distances(n);
 
-    // Process all database vectors against single query. Query stays in registers/cache
-    // throughout iteration; writing by index avoids repeated size updates from push_back.
-    for (size_t i = 0; i < database.size(); ++i) {
+    std::size_t i = 0;
+    if constexpr (std::is_same_v<Metric, L2Metric<float>> && std::is_same_v<T, float>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            float sq[4];
+            l2_squared_distance_4x(query.data(), database[i].data(), database[i + 1].data(),
+                                   database[i + 2].data(), database[i + 3].data(), dim, sq);
+            distances[i] = std::sqrt(sq[0]);
+            distances[i + 1] = std::sqrt(sq[1]);
+            distances[i + 2] = std::sqrt(sq[2]);
+            distances[i + 3] = std::sqrt(sq[3]);
+        }
+    } else if constexpr (std::is_same_v<Metric, L2Metric<std::int8_t>> &&
+                         std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            float sq[4];
+            l2_squared_distance_4x_i8(query.data(), database[i].data(), database[i + 1].data(),
+                                      database[i + 2].data(), database[i + 3].data(), dim, sq);
+            distances[i] = std::sqrt(sq[0]);
+            distances[i + 1] = std::sqrt(sq[1]);
+            distances[i + 2] = std::sqrt(sq[2]);
+            distances[i + 3] = std::sqrt(sq[3]);
+        }
+    } else if constexpr (std::is_same_v<Metric, InnerProductMetric<float>> &&
+                         std::is_same_v<T, float>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            inner_product_4x(query.data(), database[i].data(), database[i + 1].data(),
+                             database[i + 2].data(), database[i + 3].data(), dim, &distances[i]);
+        }
+    } else if constexpr (std::is_same_v<Metric, InnerProductMetric<std::int8_t>> &&
+                         std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= n; i += 4) {
+            assert(database[i].size() == dim && database[i + 1].size() == dim &&
+                   database[i + 2].size() == dim && database[i + 3].size() == dim);
+            std::int64_t dots[4];
+            sqlite_vec_cpp::simd::dot4_i8(query.data(), database[i].data(), database[i + 1].data(),
+                                          database[i + 2].data(), database[i + 3].data(), dim,
+                                          dots);
+            distances[i] = 1.0f - static_cast<float>(dots[0]);
+            distances[i + 1] = 1.0f - static_cast<float>(dots[1]);
+            distances[i + 2] = 1.0f - static_cast<float>(dots[2]);
+            distances[i + 3] = 1.0f - static_cast<float>(dots[3]);
+        }
+    }
+
+    for (; i < n; ++i) {
         distances[i] = metric(query, database[i]);
     }
 
@@ -51,10 +236,51 @@ std::vector<float> batch_distance_contiguous(std::span<const T> query, std::span
     assert(database.size() == num_vectors * dim && "Database size mismatch");
 
     std::vector<float> distances(num_vectors);
+    const T* db_ptr = database.data();
 
-    // Slice database into individual vectors and compute distances. Pre-sizing avoids
-    // push_back bookkeeping in tight scan loops.
-    for (size_t i = 0; i < num_vectors; ++i) {
+    std::size_t i = 0;
+    if constexpr (std::is_same_v<Metric, L2Metric<float>> && std::is_same_v<T, float>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            float sq[4];
+            l2_squared_distance_4x(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                                   db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim, sq);
+            distances[i] = std::sqrt(sq[0]);
+            distances[i + 1] = std::sqrt(sq[1]);
+            distances[i + 2] = std::sqrt(sq[2]);
+            distances[i + 3] = std::sqrt(sq[3]);
+        }
+    } else if constexpr (std::is_same_v<Metric, L2Metric<std::int8_t>> &&
+                         std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            float sq[4];
+            l2_squared_distance_4x_i8(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                                      db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim, sq);
+            distances[i] = std::sqrt(sq[0]);
+            distances[i + 1] = std::sqrt(sq[1]);
+            distances[i + 2] = std::sqrt(sq[2]);
+            distances[i + 3] = std::sqrt(sq[3]);
+        }
+    } else if constexpr (std::is_same_v<Metric, InnerProductMetric<float>> &&
+                         std::is_same_v<T, float>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            inner_product_4x(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                             db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim, &distances[i]);
+        }
+    } else if constexpr (std::is_same_v<Metric, InnerProductMetric<std::int8_t>> &&
+                         std::is_same_v<T, std::int8_t>) {
+        for (; i + 4 <= num_vectors; i += 4) {
+            std::int64_t dots[4];
+            sqlite_vec_cpp::simd::dot4_i8(query.data(), db_ptr + i * dim, db_ptr + (i + 1) * dim,
+                                          db_ptr + (i + 2) * dim, db_ptr + (i + 3) * dim, dim,
+                                          dots);
+            distances[i] = 1.0f - static_cast<float>(dots[0]);
+            distances[i + 1] = 1.0f - static_cast<float>(dots[1]);
+            distances[i + 2] = 1.0f - static_cast<float>(dots[2]);
+            distances[i + 3] = 1.0f - static_cast<float>(dots[3]);
+        }
+    }
+
+    for (; i < num_vectors; ++i) {
         const size_t offset = i * dim;
         std::span<const T> db_vec = database.subspan(offset, dim);
         distances[i] = metric(query, db_vec);

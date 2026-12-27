@@ -48,6 +48,10 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(SQLITE_VEC_ENABLE_AVX2) || defined(SQLITE_VEC_ENABLE_AVX)
+#include <immintrin.h>
+#endif
+
 namespace sqlite_vec_cpp::quantization {
 
 inline constexpr uint32_t kRaBitQDefaultSeed = 0x5EEDB175u;
@@ -136,6 +140,86 @@ inline uint64_t and_popcount_4planes_u64(const uint8_t* code, const uint8_t* p0,
         s3 += static_cast<uint64_t>(std::popcount(c & static_cast<unsigned int>(p3[i])));
     }
     return s0 + (s1 << 1) + (s2 << 2) + (s3 << 3);
+}
+
+/// Fused 4-vector × 4-plane AND-popcount: loads each query plane word once and
+/// evaluates against 4 candidate binary codes simultaneously.
+inline void and_popcount_4planes_batch4_u64(const uint8_t* c0, const uint8_t* c1,
+                                            const uint8_t* c2, const uint8_t* c3,
+                                            const uint8_t* p0, const uint8_t* p1,
+                                            const uint8_t* p2, const uint8_t* p3,
+                                            size_t num_bytes, uint64_t out[4]) noexcept {
+    uint64_t s0[4] = {0, 0, 0, 0};
+    uint64_t s1[4] = {0, 0, 0, 0};
+    uint64_t s2[4] = {0, 0, 0, 0};
+    uint64_t s3[4] = {0, 0, 0, 0};
+    size_t i = 0;
+    for (; i + sizeof(uint64_t) <= num_bytes; i += sizeof(uint64_t)) {
+        uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        std::memcpy(&q0, p0 + i, sizeof(q0));
+        std::memcpy(&q1, p1 + i, sizeof(q1));
+        std::memcpy(&q2, p2 + i, sizeof(q2));
+        std::memcpy(&q3, p3 + i, sizeof(q3));
+
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, c0 + i, sizeof(w0));
+        std::memcpy(&w1, c1 + i, sizeof(w1));
+        std::memcpy(&w2, c2 + i, sizeof(w2));
+        std::memcpy(&w3, c3 + i, sizeof(w3));
+
+        s0[0] += static_cast<uint64_t>(std::popcount(w0 & q0));
+        s1[0] += static_cast<uint64_t>(std::popcount(w0 & q1));
+        s2[0] += static_cast<uint64_t>(std::popcount(w0 & q2));
+        s3[0] += static_cast<uint64_t>(std::popcount(w0 & q3));
+
+        s0[1] += static_cast<uint64_t>(std::popcount(w1 & q0));
+        s1[1] += static_cast<uint64_t>(std::popcount(w1 & q1));
+        s2[1] += static_cast<uint64_t>(std::popcount(w1 & q2));
+        s3[1] += static_cast<uint64_t>(std::popcount(w1 & q3));
+
+        s0[2] += static_cast<uint64_t>(std::popcount(w2 & q0));
+        s1[2] += static_cast<uint64_t>(std::popcount(w2 & q1));
+        s2[2] += static_cast<uint64_t>(std::popcount(w2 & q2));
+        s3[2] += static_cast<uint64_t>(std::popcount(w2 & q3));
+
+        s0[3] += static_cast<uint64_t>(std::popcount(w3 & q0));
+        s1[3] += static_cast<uint64_t>(std::popcount(w3 & q1));
+        s2[3] += static_cast<uint64_t>(std::popcount(w3 & q2));
+        s3[3] += static_cast<uint64_t>(std::popcount(w3 & q3));
+    }
+    for (; i < num_bytes; ++i) {
+        const unsigned int q0 = p0[i];
+        const unsigned int q1 = p1[i];
+        const unsigned int q2 = p2[i];
+        const unsigned int q3 = p3[i];
+        const unsigned int b0 = c0[i];
+        const unsigned int b1 = c1[i];
+        const unsigned int b2 = c2[i];
+        const unsigned int b3 = c3[i];
+
+        s0[0] += static_cast<uint64_t>(std::popcount(b0 & q0));
+        s1[0] += static_cast<uint64_t>(std::popcount(b0 & q1));
+        s2[0] += static_cast<uint64_t>(std::popcount(b0 & q2));
+        s3[0] += static_cast<uint64_t>(std::popcount(b0 & q3));
+
+        s0[1] += static_cast<uint64_t>(std::popcount(b1 & q0));
+        s1[1] += static_cast<uint64_t>(std::popcount(b1 & q1));
+        s2[1] += static_cast<uint64_t>(std::popcount(b1 & q2));
+        s3[1] += static_cast<uint64_t>(std::popcount(b1 & q3));
+
+        s0[2] += static_cast<uint64_t>(std::popcount(b2 & q0));
+        s1[2] += static_cast<uint64_t>(std::popcount(b2 & q1));
+        s2[2] += static_cast<uint64_t>(std::popcount(b2 & q2));
+        s3[2] += static_cast<uint64_t>(std::popcount(b2 & q3));
+
+        s0[3] += static_cast<uint64_t>(std::popcount(b3 & q0));
+        s1[3] += static_cast<uint64_t>(std::popcount(b3 & q1));
+        s2[3] += static_cast<uint64_t>(std::popcount(b3 & q2));
+        s3[3] += static_cast<uint64_t>(std::popcount(b3 & q3));
+    }
+    for (int k = 0; k < 4; ++k) {
+        out[k] = s0[k] + (s1[k] << 1) + (s2[k] << 2) + (s3[k] << 3);
+    }
 }
 
 #ifdef SQLITE_VEC_ENABLE_NEON
@@ -255,6 +339,95 @@ inline uint64_t and_popcount_4planes_neon(const uint8_t* code, const uint8_t* p0
     }
     return total;
 }
+
+inline void and_popcount_4planes_batch4_neon(const uint8_t* c0, const uint8_t* c1,
+                                             const uint8_t* c2, const uint8_t* c3,
+                                             const uint8_t* p0, const uint8_t* p1,
+                                             const uint8_t* p2, const uint8_t* p3,
+                                             size_t num_bytes, uint64_t out[4]) noexcept {
+    uint64_t s0[4] = {0, 0, 0, 0};
+    uint64_t s1[4] = {0, 0, 0, 0};
+    uint64_t s2[4] = {0, 0, 0, 0};
+    uint64_t s3[4] = {0, 0, 0, 0};
+    size_t i = 0;
+    const size_t end16 = (num_bytes / 16) * 16;
+
+    uint8x16_t a0_0 = vdupq_n_u8(0), a0_1 = vdupq_n_u8(0), a0_2 = vdupq_n_u8(0), a0_3 = vdupq_n_u8(0);
+    uint8x16_t a1_0 = vdupq_n_u8(0), a1_1 = vdupq_n_u8(0), a1_2 = vdupq_n_u8(0), a1_3 = vdupq_n_u8(0);
+    uint8x16_t a2_0 = vdupq_n_u8(0), a2_1 = vdupq_n_u8(0), a2_2 = vdupq_n_u8(0), a2_3 = vdupq_n_u8(0);
+    uint8x16_t a3_0 = vdupq_n_u8(0), a3_1 = vdupq_n_u8(0), a3_2 = vdupq_n_u8(0), a3_3 = vdupq_n_u8(0);
+    size_t iters = 0;
+
+    while (i < end16) {
+        const uint8x16_t q0 = vld1q_u8(p0 + i);
+        const uint8x16_t q1 = vld1q_u8(p1 + i);
+        const uint8x16_t q2 = vld1q_u8(p2 + i);
+        const uint8x16_t q3 = vld1q_u8(p3 + i);
+
+        const uint8x16_t v0 = vld1q_u8(c0 + i);
+        a0_0 = vaddq_u8(a0_0, vcntq_u8(vandq_u8(v0, q0)));
+        a0_1 = vaddq_u8(a0_1, vcntq_u8(vandq_u8(v0, q1)));
+        a0_2 = vaddq_u8(a0_2, vcntq_u8(vandq_u8(v0, q2)));
+        a0_3 = vaddq_u8(a0_3, vcntq_u8(vandq_u8(v0, q3)));
+
+        const uint8x16_t v1 = vld1q_u8(c1 + i);
+        a1_0 = vaddq_u8(a1_0, vcntq_u8(vandq_u8(v1, q0)));
+        a1_1 = vaddq_u8(a1_1, vcntq_u8(vandq_u8(v1, q1)));
+        a1_2 = vaddq_u8(a1_2, vcntq_u8(vandq_u8(v1, q2)));
+        a1_3 = vaddq_u8(a1_3, vcntq_u8(vandq_u8(v1, q3)));
+
+        const uint8x16_t v2 = vld1q_u8(c2 + i);
+        a2_0 = vaddq_u8(a2_0, vcntq_u8(vandq_u8(v2, q0)));
+        a2_1 = vaddq_u8(a2_1, vcntq_u8(vandq_u8(v2, q1)));
+        a2_2 = vaddq_u8(a2_2, vcntq_u8(vandq_u8(v2, q2)));
+        a2_3 = vaddq_u8(a2_3, vcntq_u8(vandq_u8(v2, q3)));
+
+        const uint8x16_t v3 = vld1q_u8(c3 + i);
+        a3_0 = vaddq_u8(a3_0, vcntq_u8(vandq_u8(v3, q0)));
+        a3_1 = vaddq_u8(a3_1, vcntq_u8(vandq_u8(v3, q1)));
+        a3_2 = vaddq_u8(a3_2, vcntq_u8(vandq_u8(v3, q2)));
+        a3_3 = vaddq_u8(a3_3, vcntq_u8(vandq_u8(v3, q3)));
+
+        i += 16;
+        if (++iters == 31) {
+            s0[0] += reduce_u8x16(a0_0); s1[0] += reduce_u8x16(a0_1);
+            s2[0] += reduce_u8x16(a0_2); s3[0] += reduce_u8x16(a0_3);
+            s0[1] += reduce_u8x16(a1_0); s1[1] += reduce_u8x16(a1_1);
+            s2[1] += reduce_u8x16(a1_2); s3[1] += reduce_u8x16(a1_3);
+            s0[2] += reduce_u8x16(a2_0); s1[2] += reduce_u8x16(a2_1);
+            s2[2] += reduce_u8x16(a2_2); s3[2] += reduce_u8x16(a2_3);
+            s0[3] += reduce_u8x16(a3_0); s1[3] += reduce_u8x16(a3_1);
+            s2[3] += reduce_u8x16(a3_2); s3[3] += reduce_u8x16(a3_3);
+            a0_0 = a0_1 = a0_2 = a0_3 = vdupq_n_u8(0);
+            a1_0 = a1_1 = a1_2 = a1_3 = vdupq_n_u8(0);
+            a2_0 = a2_1 = a2_2 = a2_3 = vdupq_n_u8(0);
+            a3_0 = a3_1 = a3_2 = a3_3 = vdupq_n_u8(0);
+            iters = 0;
+        }
+    }
+
+    s0[0] += reduce_u8x16(a0_0); s1[0] += reduce_u8x16(a0_1);
+    s2[0] += reduce_u8x16(a0_2); s3[0] += reduce_u8x16(a0_3);
+    s0[1] += reduce_u8x16(a1_0); s1[1] += reduce_u8x16(a1_1);
+    s2[1] += reduce_u8x16(a1_2); s3[1] += reduce_u8x16(a1_3);
+    s0[2] += reduce_u8x16(a2_0); s1[2] += reduce_u8x16(a2_1);
+    s2[2] += reduce_u8x16(a2_2); s3[2] += reduce_u8x16(a2_3);
+    s0[3] += reduce_u8x16(a3_0); s1[3] += reduce_u8x16(a3_1);
+    s2[3] += reduce_u8x16(a3_2); s3[3] += reduce_u8x16(a3_3);
+
+    for (int k = 0; k < 4; ++k) {
+        out[k] = s0[k] + (s1[k] << 1) + (s2[k] << 2) + (s3[k] << 3);
+    }
+
+    if (i < num_bytes) {
+        uint64_t tail[4] = {0, 0, 0, 0};
+        and_popcount_4planes_batch4_u64(c0 + i, c1 + i, c2 + i, c3 + i, p0 + i, p1 + i, p2 + i,
+                                        p3 + i, num_bytes - i, tail);
+        for (int k = 0; k < 4; ++k) {
+            out[k] += tail[k];
+        }
+    }
+}
 #endif
 
 inline uint32_t popcount_bytes(const uint8_t* a, size_t num_bytes) noexcept {
@@ -296,6 +469,22 @@ inline uint64_t and_popcount_4planes(const uint8_t* code, const uint8_t* planes,
     }
 #endif
     return and_popcount_4planes_u64(code, p0, p1, p2, p3, plane_bytes);
+}
+
+inline void and_popcount_4planes_batch4(const uint8_t* c0, const uint8_t* c1, const uint8_t* c2,
+                                        const uint8_t* c3, const uint8_t* planes,
+                                        size_t plane_bytes, uint64_t out[4]) noexcept {
+    const uint8_t* p0 = planes;
+    const uint8_t* p1 = planes + plane_bytes;
+    const uint8_t* p2 = planes + 2 * plane_bytes;
+    const uint8_t* p3 = planes + 3 * plane_bytes;
+#ifdef SQLITE_VEC_ENABLE_NEON
+    if (plane_bytes >= 16) {
+        and_popcount_4planes_batch4_neon(c0, c1, c2, c3, p0, p1, p2, p3, plane_bytes, out);
+        return;
+    }
+#endif
+    and_popcount_4planes_batch4_u64(c0, c1, c2, c3, p0, p1, p2, p3, plane_bytes, out);
 }
 
 } // namespace detail
@@ -350,22 +539,65 @@ public:
 
     [[nodiscard]] size_t memory_bytes() const { return sign_bits_.size(); }
 
-private:
-    static constexpr size_t kRounds = 2;
-
-    static void fwht(std::span<float> data) {
+    /// Scalar reference in-place unnormalized Fast Walsh-Hadamard Transform.
+    /// `data.size()` must be a power of two; non-power-of-two or empty spans are a no-op.
+    static void fwht_scalar(std::span<float> data) noexcept {
         const size_t n = data.size();
+        if (n == 0 || !std::has_single_bit(n)) {
+            return;
+        }
+        float* ptr = data.data();
         for (size_t len = 1; len < n; len <<= 1) {
             for (size_t i = 0; i < n; i += (len << 1)) {
                 for (size_t j = i; j < i + len; ++j) {
-                    const float a = data[j];
-                    const float b = data[j + len];
-                    data[j] = a + b;
-                    data[j + len] = a - b;
+                    const float a = ptr[j];
+                    const float b = ptr[j + len];
+                    ptr[j] = a + b;
+                    ptr[j + len] = a - b;
                 }
             }
         }
     }
+
+    /// SIMD-accelerated in-place unnormalized Fast Walsh-Hadamard Transform.
+    /// Uses AVX2 for stride >= 8, NEON for stride >= 4, and scalar for smaller strides.
+    /// `data.size()` must be a power of two; non-power-of-two or empty spans are a no-op.
+    static void fwht(std::span<float> data) noexcept {
+        const size_t n = data.size();
+        if (n == 0 || !std::has_single_bit(n)) {
+            return;
+        }
+        float* ptr = data.data();
+        for (size_t len = 1; len < n; len <<= 1) {
+            for (size_t i = 0; i < n; i += (len << 1)) {
+                size_t j = i;
+#if defined(SQLITE_VEC_ENABLE_AVX2)
+                for (; j + 8 <= i + len; j += 8) {
+                    const __m256 x = _mm256_loadu_ps(ptr + j);
+                    const __m256 y = _mm256_loadu_ps(ptr + j + len);
+                    _mm256_storeu_ps(ptr + j, _mm256_add_ps(x, y));
+                    _mm256_storeu_ps(ptr + j + len, _mm256_sub_ps(x, y));
+                }
+#elif defined(SQLITE_VEC_ENABLE_NEON)
+                for (; j + 4 <= i + len; j += 4) {
+                    const float32x4_t x = vld1q_f32(ptr + j);
+                    const float32x4_t y = vld1q_f32(ptr + j + len);
+                    vst1q_f32(ptr + j, vaddq_f32(x, y));
+                    vst1q_f32(ptr + j + len, vsubq_f32(x, y));
+                }
+#endif
+                for (; j < i + len; ++j) {
+                    const float a = ptr[j];
+                    const float b = ptr[j + len];
+                    ptr[j] = a + b;
+                    ptr[j + len] = a - b;
+                }
+            }
+        }
+    }
+
+private:
+    static constexpr size_t kRounds = 2;
 
     size_t dim_;
     size_t padded_dim_;
@@ -524,68 +756,80 @@ public:
         float sum_q = 0.0f;          ///< Sum of quantized rotated query values
     };
 
-    /// Prepare query for distance estimation
-    [[nodiscard]] QueryState prepare_query(std::span<const float> query) const {
+    /// Prepare query for distance estimation into a caller-supplied QueryState
+    /// (reusing thread_local scratch buffers to avoid per-query heap allocations).
+    void prepare_query(std::span<const float> query, QueryState& state) const {
         assert(query.size() == centroid_.size());
         const size_t dim = query.size();
         const size_t padded = rotation_.padded_dim();
 
-        QueryState state;
         state.plane_bytes = padded / 8;
         state.planes.assign(4 * state.plane_bytes, 0);
+        state.dist_to_centroid = 0.0f;
+        state.vl = 0.0f;
+        state.delta = 0.0f;
+        state.sum_q = 0.0f;
+
+        struct Scratch {
+            std::vector<double> residual_d;
+            std::vector<float> residual;
+            std::vector<float> rotated;
+        };
+        thread_local Scratch scratch;
+        scratch.residual_d.resize(dim);
+        scratch.residual.resize(dim);
+        scratch.rotated.resize(padded);
 
         double dist_sq = 0.0;
         bool has_non_finite = false;
-        std::vector<double> residual_d(dim);
         for (size_t i = 0; i < dim; ++i) {
             if (!std::isfinite(query[i]) || !std::isfinite(centroid_[i])) {
                 has_non_finite = true;
                 break;
             }
             const double r = static_cast<double>(query[i]) - static_cast<double>(centroid_[i]);
-            residual_d[i] = r;
+            scratch.residual_d[i] = r;
             dist_sq += r * r;
         }
         if (has_non_finite || !std::isfinite(dist_sq)) {
             state.dist_to_centroid = 0.0f;
-            return state;
+            return;
         }
         const double dist_d = std::sqrt(dist_sq);
         if (!std::isfinite(dist_d) || dist_d <= static_cast<double>(kRaBitQEpsilon) ||
             dist_d > static_cast<double>(std::numeric_limits<float>::max())) {
             state.dist_to_centroid = 0.0f;
-            return state;
+            return;
         }
         state.dist_to_centroid = static_cast<float>(dist_d);
 
         const double inv_dist = 1.0 / dist_d;
-        std::vector<float> residual(dim);
         for (size_t i = 0; i < dim; ++i) {
-            residual[i] = static_cast<float>(residual_d[i] * inv_dist);
+            scratch.residual[i] = static_cast<float>(scratch.residual_d[i] * inv_dist);
         }
 
-        std::vector<float> rotated(padded);
-        rotation_.apply(std::span<const float>(residual), std::span<float>(rotated));
+        rotation_.apply(std::span<const float>(scratch.residual.data(), dim),
+                        std::span<float>(scratch.rotated.data(), padded));
 
         bool has_finite_rot = false;
         float vl = 0.0f;
         float vr = 0.0f;
         for (size_t i = 0; i < padded; ++i) {
-            if (!std::isfinite(rotated[i])) {
+            if (!std::isfinite(scratch.rotated[i])) {
                 continue;
             }
             if (!has_finite_rot) {
-                vl = rotated[i];
-                vr = rotated[i];
+                vl = scratch.rotated[i];
+                vr = scratch.rotated[i];
                 has_finite_rot = true;
             } else {
-                vl = std::min(vl, rotated[i]);
-                vr = std::max(vr, rotated[i]);
+                vl = std::min(vl, scratch.rotated[i]);
+                vr = std::max(vr, scratch.rotated[i]);
             }
         }
         if (!has_finite_rot) {
             state.dist_to_centroid = 0.0f;
-            return state;
+            return;
         }
 
         const double range = static_cast<double>(vr) - static_cast<double>(vl);
@@ -597,8 +841,9 @@ public:
         uint64_t sum_u = 0;
         for (size_t i = 0; i < padded; ++i) {
             double scaled = 0.0;
-            if (std::isfinite(rotated[i])) {
-                scaled = (static_cast<double>(rotated[i]) - static_cast<double>(vl)) * inv_delta;
+            if (std::isfinite(scratch.rotated[i])) {
+                scaled = (static_cast<double>(scratch.rotated[i]) - static_cast<double>(vl)) *
+                         inv_delta;
                 if (!std::isfinite(scaled)) {
                     scaled = 0.0;
                 }
@@ -613,7 +858,12 @@ public:
             }
         }
         state.sum_q = static_cast<float>(padded) * vl + state.delta * static_cast<float>(sum_u);
+    }
 
+    /// Prepare query for distance estimation
+    [[nodiscard]] QueryState prepare_query(std::span<const float> query) const {
+        QueryState state;
+        prepare_query(query, state);
         return state;
     }
 

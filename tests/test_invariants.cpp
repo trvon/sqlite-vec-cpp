@@ -208,30 +208,50 @@ void test_quantized_stores_odd_dims_parity() {
         std::vector<float> q_buf = make_random_f32(dim + 5, rng, -2.0f, 2.0f);
         std::span<const float> query(q_buf.data() + 1, dim);
 
-        // LVQ8Store
+        // LVQ8Store (symmetric INT8 SDOT store: parity between single, batch4, and exact L2 approx)
         LVQ8Store lvq8;
         lvq8.build(snap);
-        INV_CHECK(lvq8.inv_scales.size() == kN);
+        INV_CHECK(lvq8.scales.size() == kN);
+        auto lvq8_pq = lvq8.prepare_query(query);
         for (size_t i = 0; i < kN; ++i) {
-            auto ref_code = LVQ8::encode(std::span<const float>(corpus[i]));
-            const float ref_dist = LVQ8::l2_distance(query, ref_code);
             const float store_dist = lvq8.l2_distance(query, i);
             const float store_sq = lvq8.l2_distance_squared(query, i);
-            INV_CHECK(rel_approx_equal(store_dist, ref_dist, 1e-4f, 1e-4f));
+            const float pq_sq = lvq8.distance(lvq8_pq, i);
+            INV_CHECK(std::isfinite(store_dist) && store_dist >= 0.0f);
             INV_CHECK(rel_approx_equal(std::sqrt(store_sq), store_dist, 1e-5f, 1e-5f));
+            INV_CHECK(rel_approx_equal(pq_sq, store_sq, 1e-5f, 1e-5f));
+            const float exact_d = l2_distance(query, std::span<const float>(corpus[i]));
+            INV_CHECK(rel_approx_equal(store_dist, exact_d, 0.05f, 0.15f));
+        }
+        for (size_t i = 0; i + 4 <= kN; i += 4) {
+            float b4[4];
+            lvq8.distance_batch4(lvq8_pq, i, i + 1, i + 2, i + 3, b4);
+            for (size_t j = 0; j < 4; ++j) {
+                INV_CHECK(rel_approx_equal(b4[j], lvq8.distance(lvq8_pq, i + j), 1e-5f, 1e-5f));
+            }
         }
 
-        // LVQ4Store
+        // LVQ4Store (symmetric INT4 store: parity between single, batch4, and exact L2 approx)
         LVQ4Store lvq4;
         lvq4.build(snap);
-        INV_CHECK(lvq4.inv_scales.size() == kN);
+        INV_CHECK(lvq4.scales.size() == kN);
+        auto lvq4_pq = lvq4.prepare_query(query);
         for (size_t i = 0; i < kN; ++i) {
-            auto ref_code = LVQ4::encode(std::span<const float>(corpus[i]));
-            const float ref_dist = LVQ4::l2_distance(query, ref_code, dim);
             const float store_dist = lvq4.l2_distance(query, i);
             const float store_sq = lvq4.l2_distance_squared(query, i);
-            INV_CHECK(rel_approx_equal(store_dist, ref_dist, 1e-4f, 1e-4f));
+            const float pq_sq = lvq4.distance(lvq4_pq, i);
+            INV_CHECK(std::isfinite(store_dist) && store_dist >= 0.0f);
             INV_CHECK(rel_approx_equal(std::sqrt(store_sq), store_dist, 1e-5f, 1e-5f));
+            INV_CHECK(rel_approx_equal(pq_sq, store_sq, 1e-5f, 1e-5f));
+            const float exact_d = l2_distance(query, std::span<const float>(corpus[i]));
+            INV_CHECK(rel_approx_equal(store_dist, exact_d, 0.30f, 0.75f));
+        }
+        for (size_t i = 0; i + 4 <= kN; i += 4) {
+            float b4[4];
+            lvq4.distance_batch4(lvq4_pq, i, i + 1, i + 2, i + 3, b4);
+            for (size_t j = 0; j < 4; ++j) {
+                INV_CHECK(rel_approx_equal(b4[j], lvq4.distance(lvq4_pq, i + j), 1e-5f, 1e-5f));
+            }
         }
 
         // RaBitQStore vs RaBitQ standalone + popcount & 4-plane kernel parity
@@ -929,6 +949,212 @@ void test_vec0_quantized_and_bounded_exact_query() {
     std::cout << "  PASS: opt-in RaBitQ vec0 mode & bounded-heap exact query parity" << std::endl;
 }
 
+// 9. Filtered quantized vec0 search (LVQ8, LVQ4, RaBitQ) with rowid IN (...) and ef_search
+void test_vec0_filtered_quantized_search() {
+    std::cout << "Testing filtered quantized vec0 search (LVQ8, LVQ4, RaBitQ)..." << std::endl;
+
+    sqlite3* db = nullptr;
+    INV_CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    INV_CHECK(register_vec0_module(db).has_value());
+
+    constexpr size_t kDim = 64;
+    constexpr int64_t kN = 240;
+    constexpr int64_t kK = 10;
+
+    std::mt19937 rng(202605);
+    std::vector<std::vector<float>> truth(kN + 1);
+    for (int64_t id = 1; id <= kN; ++id) {
+        truth[id] = make_random_f32(kDim, rng, -2.0f, 2.0f);
+    }
+
+    // Build an IN-list of 60 allowed even rowids (25% selectivity -> exercises route_entry_points)
+    std::unordered_set<int64_t> allowed_set;
+    std::string in_list;
+    for (int64_t id = 2; id <= 120; id += 2) {
+        allowed_set.insert(id);
+        if (!in_list.empty()) {
+            in_list += ",";
+        }
+        in_list += std::to_string(id);
+    }
+
+    auto q = make_random_f32(kDim, rng, -2.0f, 2.0f);
+
+    // Exact ground truth over the filtered subset
+    std::vector<std::pair<int64_t, float>> exact_filtered;
+    for (int64_t id : allowed_set) {
+        exact_filtered.emplace_back(
+            id, l2_distance(std::span<const float>(q), std::span<const float>(truth[id])));
+    }
+    std::sort(exact_filtered.begin(), exact_filtered.end(), [](const auto& a, const auto& b) {
+        return a.second < b.second || (a.second == b.second && a.first < b.first);
+    });
+    std::unordered_set<int64_t> exact_topk;
+    for (size_t i = 0; i < static_cast<size_t>(kK); ++i) {
+        exact_topk.insert(exact_filtered[i].first);
+    }
+
+    for (const char* qmode : {"lvq8", "lvq4", "rabitq"}) {
+        std::string tbl = std::string("vecs_fq_") + qmode;
+        std::string create_sql = "CREATE VIRTUAL TABLE " + tbl + " USING vec0(embedding float[" +
+                                 std::to_string(kDim) + "], quantization=" + qmode + ")";
+        char* err = nullptr;
+        INV_CHECK(sqlite3_exec(db, create_sql.c_str(), nullptr, nullptr, &err) == SQLITE_OK);
+
+        sqlite3_stmt* ins = nullptr;
+        std::string ins_sql = "INSERT INTO " + tbl + "(rowid, embedding) VALUES (?, ?)";
+        INV_CHECK(sqlite3_prepare_v2(db, ins_sql.c_str(), -1, &ins, nullptr) == SQLITE_OK);
+        for (int64_t id = 1; id <= kN; ++id) {
+            sqlite3_bind_int64(ins, 1, id);
+            sqlite3_bind_blob(ins, 2, truth[id].data(), static_cast<int>(kDim * sizeof(float)),
+                              SQLITE_TRANSIENT);
+            INV_CHECK(sqlite3_step(ins) == SQLITE_DONE);
+            sqlite3_reset(ins);
+            sqlite3_clear_bindings(ins);
+        }
+        sqlite3_finalize(ins);
+
+        std::string query_sql = "SELECT rowid, distance FROM " + tbl +
+                                " WHERE embedding MATCH ? AND k = ? AND ef_search = 100"
+                                " AND rowid IN (" +
+                                in_list + ") ORDER BY distance";
+        sqlite3_stmt* stmt = nullptr;
+        INV_CHECK(sqlite3_prepare_v2(db, query_sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, q.data(), static_cast<int>(kDim * sizeof(float)),
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, kK);
+
+        std::vector<std::pair<int64_t, float>> res;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            res.emplace_back(sqlite3_column_int64(stmt, 0),
+                             static_cast<float>(sqlite3_column_double(stmt, 1)));
+        }
+        sqlite3_finalize(stmt);
+
+        INV_CHECK(res.size() == static_cast<size_t>(kK));
+        size_t hits = 0;
+        for (size_t i = 0; i < res.size(); ++i) {
+            const int64_t rid = res[i].first;
+            const float dist = res[i].second;
+            INV_CHECK(allowed_set.contains(rid));
+            const float exact_d =
+                l2_distance(std::span<const float>(q), std::span<const float>(truth[rid]));
+            INV_CHECK(rel_approx_equal(dist, exact_d, 1e-4f, 1e-4f));
+            if (i > 0) {
+                INV_CHECK(res[i - 1].second <= dist + 1e-6f);
+            }
+            if (exact_topk.contains(rid)) {
+                ++hits;
+            }
+        }
+        // Filtered quantized search with reranking should achieve strong recall on the filtered set
+        INV_CHECK(hits >= 8);
+
+        std::string drop_sql = "DROP TABLE " + tbl;
+        INV_CHECK(sqlite3_exec(db, drop_sql.c_str(), nullptr, nullptr, &err) == SQLITE_OK);
+    }
+
+    sqlite3_close(db);
+    std::cout << "  PASS: filtered quantized vec0 search (LVQ8, LVQ4, RaBitQ)" << std::endl;
+}
+
+void test_vec0_routed_quantized_search() {
+    std::cout << "Invariant 10: vec0 routed quantized search (rowid IN with LVQ8/RaBitQ)..."
+              << std::endl;
+
+    sqlite3* db = nullptr;
+    INV_CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    INV_CHECK(sqlite_vec_cpp::sqlite::register_vec0_module(db).has_value());
+
+    constexpr size_t kDim = 64;
+    constexpr int64_t kN = 300;
+    constexpr int64_t kK = 8;
+
+    std::mt19937 rng(202607);
+    std::vector<std::vector<float>> truth(kN + 1);
+    // Main cloud around 0.0 (rowids 1..290)
+    for (int64_t id = 1; id <= 290; ++id) {
+        truth[id] = make_random_f32(kDim, rng, -1.0f, 1.0f);
+    }
+    // Distant isolated cluster around +50.0 (rowids 291..300)
+    // Highly selective IN-list (10 / 300 = 3.3%) tests that route_entry_points
+    // is forwarded into HNSWQuantizedSearch::search_with_filter.
+    std::unordered_set<int64_t> allowed_set;
+    std::string in_list;
+    for (int64_t id = 291; id <= kN; ++id) {
+        truth[id] = make_random_f32(kDim, rng, 49.0f, 51.0f);
+        allowed_set.insert(id);
+        if (!in_list.empty()) {
+            in_list += ",";
+        }
+        in_list += std::to_string(id);
+    }
+
+    auto q = make_random_f32(kDim, rng, 49.0f, 51.0f);
+
+    std::vector<std::pair<int64_t, float>> exact_filtered;
+    for (int64_t id : allowed_set) {
+        exact_filtered.emplace_back(
+            id, l2_distance(std::span<const float>(q), std::span<const float>(truth[id])));
+    }
+    std::sort(exact_filtered.begin(), exact_filtered.end(), [](const auto& a, const auto& b) {
+        return a.second < b.second || (a.second == b.second && a.first < b.first);
+    });
+
+    for (const char* qmode : {"lvq8", "rabitq"}) {
+        std::string tbl = std::string("vecs_routed_") + qmode;
+        std::string create_sql = "CREATE VIRTUAL TABLE " + tbl + " USING vec0(embedding float[" +
+                                 std::to_string(kDim) + "], quantization=" + qmode + ")";
+        char* err = nullptr;
+        INV_CHECK(sqlite3_exec(db, create_sql.c_str(), nullptr, nullptr, &err) == SQLITE_OK);
+
+        sqlite3_stmt* ins = nullptr;
+        std::string ins_sql = "INSERT INTO " + tbl + "(rowid, embedding) VALUES (?, ?)";
+        INV_CHECK(sqlite3_prepare_v2(db, ins_sql.c_str(), -1, &ins, nullptr) == SQLITE_OK);
+        for (int64_t id = 1; id <= kN; ++id) {
+            sqlite3_bind_int64(ins, 1, id);
+            sqlite3_bind_blob(ins, 2, truth[id].data(), static_cast<int>(kDim * sizeof(float)),
+                              SQLITE_TRANSIENT);
+            INV_CHECK(sqlite3_step(ins) == SQLITE_DONE);
+            sqlite3_reset(ins);
+            sqlite3_clear_bindings(ins);
+        }
+        sqlite3_finalize(ins);
+
+        std::string query_sql = "SELECT rowid, distance FROM " + tbl +
+                                " WHERE embedding MATCH ? AND k = ? AND ef_search = 64"
+                                " AND rowid IN (" +
+                                in_list + ") ORDER BY distance";
+        sqlite3_stmt* stmt = nullptr;
+        INV_CHECK(sqlite3_prepare_v2(db, query_sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, q.data(), static_cast<int>(kDim * sizeof(float)),
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, kK);
+
+        std::vector<std::pair<int64_t, float>> res;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            res.emplace_back(sqlite3_column_int64(stmt, 0),
+                             static_cast<float>(sqlite3_column_double(stmt, 1)));
+        }
+        sqlite3_finalize(stmt);
+
+        INV_CHECK(res.size() == static_cast<size_t>(kK));
+        for (size_t i = 0; i < res.size(); ++i) {
+            const int64_t rid = res[i].first;
+            const float dist = res[i].second;
+            INV_CHECK(allowed_set.contains(rid));
+            INV_CHECK(rid == exact_filtered[i].first);
+            INV_CHECK(rel_approx_equal(dist, exact_filtered[i].second, 1e-4f, 1e-4f));
+        }
+
+        std::string drop_sql = "DROP TABLE " + tbl;
+        INV_CHECK(sqlite3_exec(db, drop_sql.c_str(), nullptr, nullptr, &err) == SQLITE_OK);
+    }
+
+    sqlite3_close(db);
+    std::cout << "  PASS: vec0 routed quantized search (LVQ8, RaBitQ)" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -940,6 +1166,8 @@ int main() {
     test_hnsw_dense_node_table_parity();
     test_mean_centered_lvq_accuracy_and_parity();
     test_vec0_quantized_and_bounded_exact_query();
+    test_vec0_filtered_quantized_search();
+    test_vec0_routed_quantized_search();
     std::cout << "All invariant tests passed!" << std::endl;
     return 0;
 }

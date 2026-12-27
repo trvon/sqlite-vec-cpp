@@ -606,20 +606,23 @@ vec0_run_ann_query(Vec0Table* table, const Value& query_value, size_t k, size_t 
         raw_results = live_index->search_phss_rerank_with_filter(
             std::span<const float>(parsed_query.value()), k, ef_search, cfg, filter,
             route_entry_points);
-    } else if (route_entry_points.empty()) {
-        // Synchronizes quantization_type read under table->ann_mutex inside vec0_ensure_quantized_search
+    } else {
+        // Synchronizes quantization_type read under table->ann_mutex inside
+        // vec0_ensure_quantized_search. Applies to both unfiltered and filtered queries.
         auto [live_ann, qsearch] = vec0_ensure_quantized_search(table, live_index);
         live_index = std::move(live_ann);
         if (qsearch) {
             raw_results = qsearch->search_with_filter(
-                std::span<const float>(parsed_query.value()), k, ef_search, filter);
-        } else {
+                std::span<const float>(parsed_query.value()), k, ef_search, filter,
+                route_entry_points);
+        } else if (route_entry_points.empty()) {
             raw_results = live_index->search_read_mostly_with_filter(
                 std::span<const float>(parsed_query.value()), k, ef_search, filter);
+        } else {
+            raw_results = live_index->search_read_mostly_with_filter_from_entries(
+                std::span<const float>(parsed_query.value()), k, ef_search, filter,
+                route_entry_points);
         }
-    } else {
-        raw_results = live_index->search_read_mostly_with_filter_from_entries(
-            std::span<const float>(parsed_query.value()), k, ef_search, filter, route_entry_points);
     }
 
     Vec0AnnQueryResult out;

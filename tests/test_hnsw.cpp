@@ -17,6 +17,7 @@
 #include <sqlite-vec-cpp/distances/l2.hpp>
 #include <sqlite-vec-cpp/index/hnsw.hpp>
 #include <sqlite-vec-cpp/index/hnsw_persistence.hpp>
+#include <sqlite-vec-cpp/index/hnsw_quantized.hpp>
 #include <sqlite-vec-cpp/utils/float16.hpp>
 
 using namespace sqlite_vec_cpp::index;
@@ -1645,6 +1646,475 @@ void test_thread_local_rng_distinct_seeds() {
     std::cout << "  ✓ ThreadLocalRNG isolates distinct seeds per instance" << std::endl;
 }
 
+void test_visited_tracker_uint16_wraparound() {
+    std::cout << "Test 28: VisitedTracker uint16_t wraparound (>=131,072 resets + growth)..."
+              << std::endl;
+
+    VisitedTracker tracker(64);
+    assert(tracker.visit(0));
+    assert(!tracker.visit(0));
+    assert(tracker.is_visited(0));
+    assert(!tracker.is_visited(1));
+
+    // Exercise >= 131,072 resets (2+ full uint16_t rollovers) including capacity growth.
+    constexpr size_t kTotalResets = 131200;
+    size_t active_cap = 64;
+    for (size_t step = 0; step < kTotalResets; ++step) {
+        if (step == 65534) {
+            active_cap = 256;
+            tracker.reset(active_cap);
+            assert(tracker.capacity() >= active_cap);
+        } else if (step == 131070) {
+            active_cap = 1024;
+            tracker.reset(active_cap);
+            assert(tracker.capacity() >= active_cap);
+        } else {
+            tracker.reset();
+        }
+        const size_t node = step % active_cap;
+        assert(!tracker.is_visited(node) && "node must not appear visited right after reset");
+        assert(!tracker.is_visited(0) && "node 0 must not collide after uint16_t wraparound");
+        assert(tracker.visit(node));
+        assert(!tracker.visit(node));
+        assert(tracker.is_visited(node));
+        if (step == 0 || step == 65534 || step == 65535 || step == 65536 || step == 131070 ||
+            step == 131071 || step == 131072 || step == kTotalResets - 1) {
+            const size_t tail = active_cap - 1;
+            assert(tracker.visit(tail) || node == tail);
+        }
+    }
+
+    // Final reset after two wraparounds clears all nodes across the grown capacity.
+    tracker.reset();
+    for (size_t id = 0; id < active_cap; ++id) {
+        assert(!tracker.is_visited(id));
+    }
+
+    // Verify ScopedVisitedTracker re-entrancy isolation directly.
+    {
+        ScopedVisitedTracker outer_guard(128);
+        auto& outer = outer_guard.get();
+        assert(outer.visit(7));
+        assert(outer.is_visited(7));
+        {
+            ScopedVisitedTracker inner_guard(256);
+            auto& inner = inner_guard.get();
+            assert(&inner != &outer && "nested ScopedVisitedTracker must use fallback tracker");
+            assert(!inner.is_visited(7));
+            assert(inner.visit(7));
+            assert(inner.visit(200));
+            assert(inner.is_visited(200));
+        }
+        // Outer tracker must still have node 7 marked and must not be polluted by inner node 200.
+        assert(outer.is_visited(7));
+        assert(!outer.is_visited(200));
+    }
+
+    std::cout << "  ✓ VisitedTracker survives >=131,072 resets + capacity growth + nesting"
+              << std::endl;
+}
+
+void test_batched_4x_hnsw_search_parity() {
+    std::cout << "Test 29: 4-vector batched HNSW search parity vs exact brute force..." << std::endl;
+
+    constexpr size_t kN = 500;
+    constexpr size_t kDim = 64;
+    constexpr size_t kQueries = 30;
+    constexpr size_t k = 10;
+
+    std::mt19937 rng(202604);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    std::vector<std::vector<float>> corpus(kN, std::vector<float>(kDim));
+    for (auto& v : corpus) {
+        for (float& x : v) {
+            x = dist(rng);
+        }
+    }
+    std::vector<std::vector<float>> queries(kQueries, std::vector<float>(kDim));
+    for (auto& q : queries) {
+        for (float& x : q) {
+            x = dist(rng);
+        }
+    }
+
+    // 1. L2Metric<float> (uses l2_squared_distance_4x in beam_search_layer_unlocked & shared)
+    {
+        HNSWIndex<float, L2Metric<float>>::Config cfg;
+        cfg.M = 16;
+        cfg.M_max = 32;
+        cfg.M_max_0 = 64;
+        cfg.ef_construction = 200;
+        HNSWIndex<float, L2Metric<float>> index(cfg);
+        index.reserve(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            index.insert_single_threaded(i, std::span<const float>(corpus[i]));
+        }
+
+        L2Metric<float> metric;
+        size_t total_hits = 0;
+        for (const auto& q : queries) {
+            std::vector<std::pair<size_t, float>> exact;
+            exact.reserve(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                exact.emplace_back(i, metric(q, corpus[i]));
+            }
+            std::partial_sort(exact.begin(), exact.begin() + k, exact.end(),
+                              [](const auto& a, const auto& b) { return a.second < b.second; });
+            std::unordered_set<size_t> exact_ids;
+            for (size_t i = 0; i < k; ++i) {
+                exact_ids.insert(exact[i].first);
+            }
+
+            auto ann = index.search_read_mostly(q, k, 128);
+            assert(ann.size() == k);
+            for (size_t i = 0; i < k; ++i) {
+                if (exact_ids.contains(ann[i].first)) {
+                    ++total_hits;
+                }
+                const float exact_d = metric(q, corpus[ann[i].first]);
+                assert(std::abs(ann[i].second - exact_d) < 1e-3f);
+                if (i > 0) {
+                    assert(ann[i - 1].second <= ann[i].second + 1e-6f);
+                }
+            }
+        }
+        const float recall =
+            static_cast<float>(total_hits) / static_cast<float>(kQueries * k);
+        assert(recall >= 0.95f && "L2 batched HNSW recall@10 must be >= 95%");
+    }
+
+    // 2. InnerProductMetric<float> (uses inner_product_4x)
+    {
+        std::vector<std::vector<float>> norm_corpus = corpus;
+        std::vector<std::vector<float>> norm_queries = queries;
+        auto normalize = [](std::vector<float>& v) {
+            float n = 0.0f;
+            for (float x : v)
+                n += x * x;
+            n = std::sqrt(n);
+            if (n > 1e-8f) {
+                for (float& x : v)
+                    x /= n;
+            }
+        };
+        for (auto& v : norm_corpus)
+            normalize(v);
+        for (auto& q : norm_queries)
+            normalize(q);
+
+        HNSWIndex<float, InnerProductMetric<float>>::Config cfg;
+        cfg.M = 16;
+        cfg.M_max = 32;
+        cfg.M_max_0 = 64;
+        cfg.ef_construction = 200;
+        HNSWIndex<float, InnerProductMetric<float>> index(cfg);
+        index.reserve(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            index.insert_single_threaded(i, std::span<const float>(norm_corpus[i]));
+        }
+
+        InnerProductMetric<float> metric;
+        size_t total_hits = 0;
+        for (const auto& q : norm_queries) {
+            std::vector<std::pair<size_t, float>> exact;
+            exact.reserve(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                exact.emplace_back(i, metric(q, norm_corpus[i]));
+            }
+            std::partial_sort(exact.begin(), exact.begin() + k, exact.end(),
+                              [](const auto& a, const auto& b) { return a.second < b.second; });
+            std::unordered_set<size_t> exact_ids;
+            for (size_t i = 0; i < k; ++i) {
+                exact_ids.insert(exact[i].first);
+            }
+
+            auto ann = index.search_read_mostly(q, k, 128);
+            assert(ann.size() == k);
+            for (size_t i = 0; i < k; ++i) {
+                if (exact_ids.contains(ann[i].first)) {
+                    ++total_hits;
+                }
+                const float exact_d = metric(q, norm_corpus[ann[i].first]);
+                assert(std::abs(ann[i].second - exact_d) < 1e-3f);
+            }
+        }
+        const float recall =
+            static_cast<float>(total_hits) / static_cast<float>(kQueries * k);
+        assert(recall >= 0.95f && "IP batched HNSW recall@10 must be >= 95%");
+    }
+
+    std::cout << "  ✓ 4-vector batched HNSW search achieves >= 95% recall for L2 and IP"
+              << std::endl;
+}
+
+void test_nested_search_reentrancy() {
+    std::cout << "Test 30: Nested HNSW search re-entrancy (FP32 + quantized, same & diff dims)..."
+              << std::endl;
+
+    constexpr size_t kDimA = 32;
+    constexpr size_t kDimB1 = 32;
+    constexpr size_t kDimB2 = 64;
+    constexpr size_t kNA = 180;
+    constexpr size_t kNB = 150;
+    constexpr size_t kK = 8;
+    constexpr size_t kEf = 40;
+
+    std::mt19937 rng(202606);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    auto make_vec = [&](size_t d) {
+        std::vector<float> v(d);
+        for (float& x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+
+    HNSWIndex<float, L2Metric<float>>::Config cfg;
+    cfg.M = 12;
+    cfg.M_max = 24;
+    cfg.M_max_0 = 48;
+    cfg.ef_construction = 100;
+
+    HNSWIndex<float, L2Metric<float>> index_a(cfg);
+    HNSWIndex<float, L2Metric<float>> index_b1(cfg);
+    HNSWIndex<float, L2Metric<float>> index_b2(cfg);
+
+    for (size_t i = 0; i < kNA; ++i) {
+        auto v = make_vec(kDimA);
+        index_a.insert_single_threaded(i, std::span<const float>(v));
+    }
+    for (size_t i = 0; i < kNB; ++i) {
+        auto v1 = make_vec(kDimB1);
+        index_b1.insert_single_threaded(i, std::span<const float>(v1));
+        auto v2 = make_vec(kDimB2);
+        index_b2.insert_single_threaded(i, std::span<const float>(v2));
+    }
+
+    HNSWQuantizedSearch<float, L2Metric<float>>::Config lvq_cfg;
+    lvq_cfg.quantization = QuantizationType::LVQ8;
+    lvq_cfg.rerank_factor = 4;
+
+    HNSWQuantizedSearch<float, L2Metric<float>>::Config rabitq_cfg;
+    rabitq_cfg.quantization = QuantizationType::RaBitQ;
+    rabitq_cfg.rerank_factor = 4;
+
+    HNSWQuantizedSearch<float, L2Metric<float>> qsearch_a(index_a, lvq_cfg);
+    qsearch_a.build_quantization();
+    HNSWQuantizedSearch<float, L2Metric<float>> qsearch_b1(index_b1, lvq_cfg);
+    qsearch_b1.build_quantization();
+    HNSWQuantizedSearch<float, L2Metric<float>> qsearch_b2(index_b2, rabitq_cfg);
+    qsearch_b2.build_quantization();
+
+    auto qa = make_vec(kDimA);
+    auto qb1 = make_vec(kDimB1);
+    auto qb2 = make_vec(kDimB2);
+
+    auto results_equal = [](const std::vector<std::pair<size_t, float>>& a,
+                            const std::vector<std::pair<size_t, float>>& b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].first != b[i].first || std::abs(a[i].second - b[i].second) > 1e-6f) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto even_filter = [](size_t id) { return (id % 2) == 0; };
+
+    // Baselines (non-nested)
+    const auto base_a_fp32 =
+        index_a.search_with_filter(std::span<const float>(qa), kK, kEf, even_filter);
+    const auto base_a_quant =
+        qsearch_a.search_with_filter(std::span<const float>(qa), kK, kEf, even_filter);
+    const auto base_b1_fp32 = index_b1.search(std::span<const float>(qb1), kK, kEf);
+    const auto base_b1_quant = qsearch_b1.search(std::span<const float>(qb1), kK, kEf);
+    const auto base_b2_fp32 = index_b2.search(std::span<const float>(qb2), kK, kEf);
+    const auto base_b2_quant = qsearch_b2.search(std::span<const float>(qb2), kK, kEf);
+
+    assert(base_a_fp32.size() == kK);
+    assert(base_a_quant.size() == kK);
+    assert(base_b1_fp32.size() == kK);
+    assert(base_b1_quant.size() == kK);
+    assert(base_b2_fp32.size() == kK);
+    assert(base_b2_quant.size() == kK);
+
+    // 1. FP32 outer on Index A -> nested FP32 + quantized inner on B1 (32d) and B2 (64d)
+    size_t inner_calls = 0;
+    auto nested_filter = [&](size_t id) {
+        // Trigger inner searches across all four combinations on the first few filter checks
+        switch (inner_calls % 4) {
+            case 0: {
+                auto r = index_b1.search(std::span<const float>(qb1), kK, kEf);
+                assert(results_equal(r, base_b1_fp32) &&
+                       "nested FP32 inner (same dim) must match non-nested baseline");
+                break;
+            }
+            case 1: {
+                auto r = qsearch_b1.search(std::span<const float>(qb1), kK, kEf);
+                assert(results_equal(r, base_b1_quant) &&
+                       "nested quantized inner (same dim) must match non-nested baseline");
+                break;
+            }
+            case 2: {
+                auto r = index_b2.search(std::span<const float>(qb2), kK, kEf);
+                assert(results_equal(r, base_b2_fp32) &&
+                       "nested FP32 inner (diff dim) must match non-nested baseline");
+                break;
+            }
+            case 3: {
+                auto r = qsearch_b2.search(std::span<const float>(qb2), kK, kEf);
+                assert(results_equal(r, base_b2_quant) &&
+                       "nested quantized inner (diff dim) must match non-nested baseline");
+                break;
+            }
+        }
+        ++inner_calls;
+        return even_filter(id);
+    };
+
+    const auto nested_a_fp32 =
+        index_a.search_with_filter(std::span<const float>(qa), kK, kEf, nested_filter);
+    assert(inner_calls >= 4);
+    assert(results_equal(nested_a_fp32, base_a_fp32) &&
+           "FP32 outer search with nested inner searches must match non-nested baseline");
+
+    // 2. Quantized outer on Index A -> nested FP32 + quantized inner on B1 (32d) and B2 (64d)
+    inner_calls = 0;
+    const auto nested_a_quant =
+        qsearch_a.search_with_filter(std::span<const float>(qa), kK, kEf, nested_filter);
+    assert(inner_calls >= 4);
+    assert(results_equal(nested_a_quant, base_a_quant) &&
+           "Quantized outer search with nested inner searches must match non-nested baseline");
+
+    std::cout << "  ✓ Nested HNSW searches (FP32 + quantized, 32d + 64d) match non-nested baselines"
+              << std::endl;
+}
+
+void test_same_index_reentrancy_with_pending_writer() {
+    std::cout << "Test: Same-index nested search re-entrancy with pending writer..." << std::endl;
+
+    constexpr size_t kDim = 32;
+    constexpr size_t kN = 128;
+    constexpr size_t kK = 8;
+    constexpr size_t kEf = 48;
+
+    HNSWIndex<float, L2Metric<float>>::Config cfg;
+    cfg.M = 12;
+    cfg.M_max = 24;
+    cfg.M_max_0 = 48;
+    cfg.ef_construction = 80;
+    HNSWIndex<float, L2Metric<float>> index(cfg);
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    auto make_vec = [&]() {
+        std::vector<float> v(kDim);
+        for (float& x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+
+    for (size_t i = 0; i < kN; ++i) {
+        index.insert_single_threaded(i, make_vec());
+    }
+    const auto q_outer = make_vec();
+    const auto q_inner = make_vec();
+    const auto writer_vec = make_vec();
+
+    std::atomic<bool> in_filter{false};
+    std::atomic<bool> writer_started{false};
+    std::atomic<bool> inner_done{false};
+
+    std::thread writer([&]() {
+        while (!in_filter.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        writer_started.store(true, std::memory_order_release);
+        // Blocks on nodes_mutex_.lock() while outer search holds lock_shared();
+        // sets writers_waiting_ > 0 so a non-reentrant inner lock_shared() would deadlock.
+        index.insert(kN + 1, std::span<const float>(writer_vec));
+    });
+
+    auto same_index_filter = [&](size_t id) -> bool {
+        if (!inner_done.exchange(true, std::memory_order_acq_rel)) {
+            in_filter.store(true, std::memory_order_release);
+            while (!writer_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Give writer thread a moment to enter lock() and increment writers_waiting_.
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            auto inner = index.search(std::span<const float>(q_inner), kK, kEf);
+            assert(inner.size() == kK);
+        }
+        return (id % 2) == 0;
+    };
+
+    auto outer = index.search_with_filter(std::span<const float>(q_outer), kK, kEf,
+                                          same_index_filter);
+    writer.join();
+
+    assert(inner_done.load());
+    assert(outer.size() == kK);
+    for (const auto& [id, d] : outer) {
+        assert((id % 2) == 0);
+        assert(std::isfinite(d));
+    }
+    assert(index.size() == kN + 1);
+
+    std::cout << "  ✓ Same-index nested search with pending writer completed without deadlock"
+              << std::endl;
+}
+
+void test_absent_and_deleted_preferred_entries_fallback() {
+    std::cout << "Testing search_read_mostly_with_filter_from_entries absent/deleted fallback..."
+              << std::endl;
+
+    std::mt19937 rng(4001);
+    const size_t dim = 32;
+    const size_t corpus_size = 120;
+    const size_t k = 10;
+
+    HNSWIndex<float, L2Metric<float>> index;
+    for (size_t i = 0; i < corpus_size; ++i) {
+        auto v = generate_vector(dim, rng);
+        index.insert_single_threaded(i, std::span<const float>(v));
+    }
+
+    index.remove(4);
+    index.remove(6);
+
+    auto even_filter = [](size_t id) { return (id % 2) == 0; };
+    auto q = generate_vector(dim, rng);
+
+    std::vector<size_t> missing_entries = {999999, 888888};
+    auto res_missing = index.search_read_mostly_with_filter_from_entries(
+        std::span<const float>(q), k, 60, even_filter, missing_entries);
+    assert(res_missing.size() == k);
+    for (const auto& [id, d] : res_missing) {
+        assert((id % 2) == 0);
+        assert(id != 4 && id != 6);
+        assert(std::isfinite(d));
+    }
+
+    std::vector<size_t> deleted_entries = {4, 6};
+    auto res_deleted = index.search_read_mostly_with_filter_from_entries(
+        std::span<const float>(q), k, 60, even_filter, deleted_entries);
+    assert(res_deleted.size() == k);
+    for (const auto& [id, d] : res_deleted) {
+        assert((id % 2) == 0);
+        assert(id != 4 && id != 6);
+        assert(std::isfinite(d));
+    }
+
+    std::cout << "  ✓ Absent and soft-deleted preferred_entries fall back cleanly" << std::endl;
+}
+
 int main() {
     std::cout << "Running HNSW tests...\n" << std::endl;
 
@@ -1691,6 +2161,11 @@ int main() {
     test_sparse_id_single_threaded_no_oom();
     test_build_parallel_bumps_generation();
     test_thread_local_rng_distinct_seeds();
+    test_visited_tracker_uint16_wraparound();
+    test_batched_4x_hnsw_search_parity();
+    test_nested_search_reentrancy();
+    test_same_index_reentrancy_with_pending_writer();
+    test_absent_and_deleted_preferred_entries_fallback();
 
     std::cout << "\nAll HNSW tests passed!" << std::endl;
     return 0;
