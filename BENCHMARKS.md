@@ -1,5 +1,42 @@
 # Vector Engine Benchmarks
 
+## Release-mode SIMD, SDOT LVQ-8, FWHT RaBitQ, and HNSW batching (2026-12)
+
+Apple Silicon ARM64 NEON + DotProd (`vdotq_s32`), `meson setup build-release -Dbuildtype=release -Denable_benchmarks=true`.
+
+### Before vs. after (10,000 Gaussian vectors, 384d, 100 queries, k=10 unless noted)
+
+| Workload | Before | After | Speedup | Recall@10 |
+|---|---:|---:|---:|---:|
+| `BM_Batch_Int8_1Kx384` | 57,845 ns | 5,320 ns | 10.87x | exact |
+| `LVQ-8 (2x rerank)`, ef=100 | 802.3 us | 199.0 us (5,024 QPS) | 4.03x | 98.0% |
+| `LVQ-8 (2x rerank)`, ef=50 | 462.6 us | 121.3 us (8,242 QPS) | 3.81x | 94.2% |
+| `LVQ-8 (3x rerank)`, ef=100 | 1,060.5 us | 284.3 us (3,517 QPS) | 3.73x | 99.2% |
+| `FP32 HNSW`, ef=100 | 710.4 us | 218.2 us (4,583 QPS) | 3.26x | 94.2% |
+| `FP32 HNSW`, ef=50 | 355.3 us | 128.2 us (7,803 QPS) | 2.77x | 82.2% |
+| `RaBitQ (3x rerank)`, ef=100 | 630.1 us | 304.4 us (3,285 QPS) | 2.07x | 97.2% (761 KiB) |
+| `RaBitQ` build (SIMD FWHT) | 69.9 ms | 43.2 ms | 1.62x | — |
+| HNSW 10K x 384d sequential build | 47,573 ms | 22,638 ms | 2.10x | — |
+| `vec0` warm ANN (5K x 128d, k=10) | 169.6 us | 72.8 us (13,730 QPS) | 2.33x | 96.7% |
+| `vec0` cold build (5K x 128d) | 888.3 ms | 372.3 ms | 2.39x | — |
+
+Symmetric `LVQ-8` (`int8_t[-127, 127]` + `vdotq_s32` 4-vector SDOT, 392 B/vec at 384d) is faster than unquantized FP32 at matched `ef_search` while delivering +3.8 pts higher Recall@10.
+
+### `vec0` end-to-end 768d / 1024d matrix (`vec0_ann_benchmark`, 2,000 rows, 50 queries, k=10, ef=100)
+
+| Dim | Quantization | Warm search (us/q) | QPS | Recall@10 | Exact scan (us/q) |
+|---:|---|---:|---:|---:|---:|
+| 768 | `none` (FP32) | 168.4 | 5,937 | 99.2% | 519.3 |
+| 768 | `lvq8` | 215.8 | 4,634 | 100.0% | 519.9 |
+| 768 | `rabitq` | 222.1 | 4,502 | 100.0% | 482.0 |
+| 1024 | `none` (FP32) | 195.3 | 5,120 | 99.4% | 627.5 |
+| 1024 | `lvq8` | 210.0 | 4,763 | 100.0% | 635.8 |
+| 1024 | `rabitq` | 222.1 | 4,503 | 98.8% | 633.1 |
+
+---
+
+## Historical baselines (2026-04 to 2026-06)
+
 Apple M4 Max, 16-core, macOS 26.5. YAMS debug build with asan+coverage.
 
 ## Quantized two-stage HNSW search (quantized_search_benchmark)
