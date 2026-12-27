@@ -309,6 +309,201 @@ void test_entry_point_blob_corruption() {
               << std::endl;
 }
 
+void test_mixed_dim_and_oob_entry_layer() {
+    std::cout << "Fuzz 9: mixed-dim nodes & out-of-bounds entry_point_layer..." << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    std::mt19937 rng(777);
+
+    Index index;
+    for (size_t i = 0; i < 16; ++i) {
+        auto v = generate_vector(kDim, rng);
+        index.insert(i, std::span<const float>(v));
+    }
+
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(":memory:", &db);
+    assert(rc == SQLITE_OK);
+    char* err = nullptr;
+    rc = save_hnsw_index(db, "main", "fuzz4", index, &err);
+    assert(rc == SQLITE_OK);
+    sqlite3_free(err);
+
+    // 1) Inject a node with a different dimension (kDim + 4)
+    {
+        auto wrong_vec = generate_vector(kDim + 4, rng);
+        HNSWNode<float> bad_node(999, std::span<const float>(wrong_vec), 0);
+        auto bad_blob = serialize_hnsw_node(bad_node);
+
+        sqlite3_stmt* stmt = nullptr;
+        rc = sqlite3_prepare_v2(
+            db, "INSERT INTO fuzz4_hnsw_nodes (node_id, data) VALUES (999, ?)", -1, &stmt, nullptr);
+        assert(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, bad_blob.data(), static_cast<int>(bad_blob.size()),
+                          SQLITE_TRANSIENT);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+
+        assert(throws_runtime_error([&] {
+            char* e = nullptr;
+            (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz4", &e);
+            sqlite3_free(e);
+        }));
+
+        rc = sqlite3_exec(db, "DELETE FROM fuzz4_hnsw_nodes WHERE node_id = 999", nullptr, nullptr,
+                          nullptr);
+        assert(rc == SQLITE_OK);
+    }
+
+    // 2) Patch entry_point_layer to an out-of-bounds value (e.g., 32)
+    {
+        uint64_t bad_ep[2] = {index.entry_point(), 32};
+        sqlite3_stmt* stmt = nullptr;
+        rc = sqlite3_prepare_v2(
+            db, "UPDATE fuzz4_hnsw_meta SET value = ? WHERE key = 'entry_point'", -1, &stmt,
+            nullptr);
+        assert(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, bad_ep, sizeof(bad_ep), SQLITE_TRANSIENT);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+
+        assert(throws_runtime_error([&] {
+            char* e = nullptr;
+            (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz4", &e);
+            sqlite3_free(e);
+        }));
+    }
+
+    sqlite3_close(db);
+    std::cout << "  ✓ mixed-dim nodes and OOB entry_point_layer rejected cleanly" << std::endl;
+}
+
+void test_invalid_config_parameters() {
+    std::cout << "Fuzz 10: invalid HNSW Config parameters rejected..." << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    auto check_rejected = [](Index::Config cfg) {
+        auto blob = serialize_hnsw_config<float, L2Metric<float>>(cfg);
+        assert(throws_runtime_error(
+            [&] { (void)deserialize_hnsw_config<float, L2Metric<float>>(blob.data(), blob.size()); }));
+    };
+
+    {
+        Index::Config c;
+        c.M = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.M_max = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.M_max_0 = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ef_construction = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = 0.0f;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = -1.0f;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = std::numeric_limits<float>::quiet_NaN();
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = std::numeric_limits<float>::infinity();
+        check_rejected(c);
+    }
+
+    std::cout << "  ✓ all invalid Config parameters rejected" << std::endl;
+}
+
+void test_overwrite_after_compaction_and_savepoint_nesting() {
+    std::cout << "Fuzz 11: save_hnsw_index overwrite after compaction & savepoint nesting..."
+              << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    std::mt19937 rng(888);
+
+    Index index;
+    for (size_t i = 0; i < 32; ++i) {
+        auto v = generate_vector(kDim, rng);
+        index.insert(i, std::span<const float>(v));
+    }
+    // Soft-delete half the nodes and save
+    for (size_t i = 0; i < 16; ++i) {
+        index.remove(i);
+    }
+
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(":memory:", &db);
+    assert(rc == SQLITE_OK);
+    char* err = nullptr;
+    rc = save_hnsw_index(db, "main", "compact_tbl", index, &err);
+    assert(rc == SQLITE_OK);
+    sqlite3_free(err);
+
+    // Now compact (eliminating nodes 0..15 and clearing deleted_ids) and save inside an outer txn
+    Index compacted = index.compact();
+    assert(compacted.size() == 16);
+    assert(compacted.deleted_ids_snapshot().empty());
+
+    rc = sqlite3_exec(db, "BEGIN TRANSACTION", nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+    err = nullptr;
+    rc = save_hnsw_index(db, "main", "compact_tbl", compacted, &err);
+    assert(rc == SQLITE_OK);
+    sqlite3_free(err);
+    rc = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+
+    // Reload and verify stale nodes (0..15) and stale deleted_ids meta row were purged
+    err = nullptr;
+    auto reloaded = load_hnsw_index<float, L2Metric<float>>(db, "main", "compact_tbl", &err);
+    sqlite3_free(err);
+    assert(reloaded.size() == 16);
+    assert(reloaded.deleted_ids_snapshot().empty());
+
+    // Also verify load_hnsw_nodes_incremental rejects node_id mismatch
+    {
+        auto v = generate_vector(kDim, rng);
+        HNSWNode<float> mismatched(12345, std::span<const float>(v), 0);
+        auto blob = serialize_hnsw_node(mismatched);
+        sqlite3_stmt* stmt = nullptr;
+        rc = sqlite3_prepare_v2(
+            db, "INSERT INTO compact_tbl_hnsw_nodes (node_id, data) VALUES (9999, ?)", -1, &stmt,
+            nullptr);
+        assert(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+
+        assert(throws_runtime_error([&] {
+            char* e = nullptr;
+            (void)load_hnsw_nodes_incremental<float>(db, "main", "compact_tbl", 100, &e);
+            sqlite3_free(e);
+        }));
+    }
+
+    sqlite3_close(db);
+    std::cout << "  ✓ overwrite after compaction purged stale rows; nested SAVEPOINT succeeded"
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -322,6 +517,9 @@ int main() {
     test_load_index_corrupt_shadow_rows();
     test_load_index_dangling_edges();
     test_entry_point_blob_corruption();
+    test_mixed_dim_and_oob_entry_layer();
+    test_invalid_config_parameters();
+    test_overwrite_after_compaction_and_savepoint_nesting();
 
     std::cout << "=== All persistence fuzz tests passed ===" << std::endl;
     return 0;

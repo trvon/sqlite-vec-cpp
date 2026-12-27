@@ -3,6 +3,9 @@
 // while leveraging modern C++20/23 implementation internally
 
 #include <sqlite3.h>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 #include <sqlite-vec-cpp/sqlite/registration.hpp>
 #include <sqlite-vec-cpp/sqlite_vec.hpp>
 
@@ -61,17 +64,26 @@ int sqlite3_vec_distance_l2(const void* vec1, size_t size1, const void* vec2, si
             return SQLITE_ERROR;
         }
 
-        size_t dim1 = size1 / sizeof(float);
-        size_t dim2 = size2 / sizeof(float);
-
-        if (dim1 != dim2) {
+        if (size1 == 0 || size2 == 0 || (size1 % sizeof(float)) != 0 ||
+            (size2 % sizeof(float)) != 0 || size1 != size2) {
             return SQLITE_ERROR;
         }
 
-        std::span<const float> v1(static_cast<const float*>(vec1), dim1);
-        std::span<const float> v2(static_cast<const float*>(vec2), dim2);
-
-        *result = sqlite_vec_cpp::distances::l2_distance(v1, v2);
+        const size_t dim = size1 / sizeof(float);
+        const bool aligned1 = (reinterpret_cast<std::uintptr_t>(vec1) % alignof(float)) == 0;
+        const bool aligned2 = (reinterpret_cast<std::uintptr_t>(vec2) % alignof(float)) == 0;
+        if (aligned1 && aligned2) {
+            std::span<const float> v1(static_cast<const float*>(vec1), dim);
+            std::span<const float> v2(static_cast<const float*>(vec2), dim);
+            *result = sqlite_vec_cpp::distances::l2_distance(v1, v2);
+        } else {
+            std::vector<float> buf1(dim);
+            std::vector<float> buf2(dim);
+            std::memcpy(buf1.data(), vec1, size1);
+            std::memcpy(buf2.data(), vec2, size2);
+            *result = sqlite_vec_cpp::distances::l2_distance(std::span<const float>(buf1),
+                                                             std::span<const float>(buf2));
+        }
         return SQLITE_OK;
     } catch (...) {
         // Propagate any exception as a generic error to the C API
@@ -86,17 +98,26 @@ int sqlite3_vec_distance_cosine(const void* vec1, size_t size1, const void* vec2
             return SQLITE_ERROR;
         }
 
-        size_t dim1 = size1 / sizeof(float);
-        size_t dim2 = size2 / sizeof(float);
-
-        if (dim1 != dim2) {
+        if (size1 == 0 || size2 == 0 || (size1 % sizeof(float)) != 0 ||
+            (size2 % sizeof(float)) != 0 || size1 != size2) {
             return SQLITE_ERROR;
         }
 
-        std::span<const float> v1(static_cast<const float*>(vec1), dim1);
-        std::span<const float> v2(static_cast<const float*>(vec2), dim2);
-
-        *result = sqlite_vec_cpp::distances::cosine_distance(v1, v2);
+        const size_t dim = size1 / sizeof(float);
+        const bool aligned1 = (reinterpret_cast<std::uintptr_t>(vec1) % alignof(float)) == 0;
+        const bool aligned2 = (reinterpret_cast<std::uintptr_t>(vec2) % alignof(float)) == 0;
+        if (aligned1 && aligned2) {
+            std::span<const float> v1(static_cast<const float*>(vec1), dim);
+            std::span<const float> v2(static_cast<const float*>(vec2), dim);
+            *result = sqlite_vec_cpp::distances::cosine_distance(v1, v2);
+        } else {
+            std::vector<float> buf1(dim);
+            std::vector<float> buf2(dim);
+            std::memcpy(buf1.data(), vec1, size1);
+            std::memcpy(buf2.data(), vec2, size2);
+            *result = sqlite_vec_cpp::distances::cosine_distance(std::span<const float>(buf1),
+                                                                 std::span<const float>(buf2));
+        }
         return SQLITE_OK;
     } catch (...) {
         // Propagate any exception as a generic error to the C API

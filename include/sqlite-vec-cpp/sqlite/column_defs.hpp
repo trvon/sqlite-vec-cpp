@@ -2,6 +2,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include "../utils/error.hpp"
@@ -177,6 +178,9 @@ struct MetadataColumnDefinition {
                                                   std::size_t dimensions) noexcept {
     switch (element_type) {
         case VectorElementType::Float32:
+            if (dimensions > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+                return 0;
+            }
             return dimensions * sizeof(float);
         case VectorElementType::Int8:
             return dimensions * sizeof(std::int8_t);

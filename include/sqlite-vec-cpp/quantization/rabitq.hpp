@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <span>
@@ -374,11 +375,11 @@ private:
 
 /// Binary code produced by RaBitQ encoding
 struct RaBitQCode {
-    std::vector<uint8_t> bits; ///< Packed binary code (padded_dim/8 bytes)
-    float norm = 0.0f;         ///< L2 norm of the original vector
+    std::vector<uint8_t> bits;     ///< Packed binary code (padded_dim/8 bytes)
+    float norm = 0.0f;             ///< L2 norm of the original vector
     float dist_to_centroid = 0.0f; ///< ||v - c||, used in the distance identity
-    float ip_quant = 1.0f;     ///< <x_bar, o_rot>, the per-vector correction factor
-    uint16_t code_popcount = 0; ///< Precomputed popcount(bits)
+    float ip_quant = 1.0f;         ///< <x_bar, o_rot>, the per-vector correction factor
+    uint32_t code_popcount = 0;    ///< Precomputed popcount(bits)
 
     /// Number of packed bytes
     [[nodiscard]] size_t byte_size() const { return bits.size(); }
@@ -401,18 +402,25 @@ public:
             return {};
 
         size_t dim = vectors[0].size();
-        std::vector<float> centroid(dim, 0.0f);
+        std::vector<double> acc(dim, 0.0);
+        std::vector<size_t> counts(dim, 0);
 
         for (const auto& vec : vectors) {
             assert(vec.size() == dim);
             for (size_t i = 0; i < dim; ++i) {
-                centroid[i] += vec[i];
+                if (std::isfinite(vec[i])) {
+                    acc[i] += static_cast<double>(vec[i]);
+                    ++counts[i];
+                }
             }
         }
 
-        float inv_n = 1.0f / static_cast<float>(vectors.size());
+        std::vector<float> centroid(dim, 0.0f);
         for (size_t i = 0; i < dim; ++i) {
-            centroid[i] *= inv_n;
+            if (counts[i] > 0) {
+                const double mean = acc[i] / static_cast<double>(counts[i]);
+                centroid[i] = std::isfinite(mean) ? static_cast<float>(mean) : 0.0f;
+            }
         }
 
         return centroid;
@@ -428,26 +436,46 @@ public:
         RaBitQCode code;
         code.bits.assign(padded / 8, 0);
 
-        float norm_sq = 0.0f;
-        float dist_sq = 0.0f;
-        std::vector<float> residual(dim);
+        double norm_sq = 0.0;
+        double dist_sq = 0.0;
+        bool has_non_finite = false;
+        std::vector<double> residual_d(dim);
         for (size_t i = 0; i < dim; ++i) {
-            norm_sq += vec[i] * vec[i];
-            residual[i] = vec[i] - centroid_[i];
-            dist_sq += residual[i] * residual[i];
+            if (!std::isfinite(vec[i]) || !std::isfinite(centroid_[i])) {
+                has_non_finite = true;
+                break;
+            }
+            const double v = static_cast<double>(vec[i]);
+            const double r = v - static_cast<double>(centroid_[i]);
+            norm_sq += v * v;
+            residual_d[i] = r;
+            dist_sq += r * r;
         }
-        code.norm = std::sqrt(norm_sq);
-        code.dist_to_centroid = std::sqrt(dist_sq);
-
-        if (code.dist_to_centroid <= kRaBitQEpsilon) {
+        if (has_non_finite || !std::isfinite(dist_sq)) {
+            code.norm = 0.0f;
             code.dist_to_centroid = 0.0f;
             code.ip_quant = 1.0f;
             return code;
         }
 
-        const float inv_dist = 1.0f / code.dist_to_centroid;
+        const double norm_d = std::sqrt(norm_sq);
+        const double dist_d = std::sqrt(dist_sq);
+        code.norm = std::isfinite(norm_d) ? static_cast<float>(norm_d) : 0.0f;
+        code.dist_to_centroid =
+            (std::isfinite(dist_d) && dist_d <= static_cast<double>(std::numeric_limits<float>::max()))
+                ? static_cast<float>(dist_d)
+                : 0.0f;
+
+        if (dist_d <= static_cast<double>(kRaBitQEpsilon) || code.dist_to_centroid <= 0.0f) {
+            code.dist_to_centroid = 0.0f;
+            code.ip_quant = 1.0f;
+            return code;
+        }
+
+        const double inv_dist = 1.0 / dist_d;
+        std::vector<float> residual(dim);
         for (size_t i = 0; i < dim; ++i) {
-            residual[i] *= inv_dist;
+            residual[i] = static_cast<float>(residual_d[i] * inv_dist);
         }
 
         std::vector<float> rotated(padded);
@@ -456,14 +484,18 @@ public:
         float abs_sum = 0.0f;
         uint32_t pc = 0;
         for (size_t i = 0; i < padded; ++i) {
+            if (!std::isfinite(rotated[i])) {
+                continue;
+            }
             abs_sum += std::abs(rotated[i]);
             if (rotated[i] >= 0.0f) {
-                code.bits[i / 8] |= (1u << (i % 8));
+                code.bits[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
                 ++pc;
             }
         }
-        code.code_popcount = static_cast<uint16_t>(std::min<uint32_t>(pc, 65535u));
-        code.ip_quant = std::max(abs_sum * rotation_.inv_sqrt_padded(), kRaBitQEpsilon);
+        code.code_popcount = pc;
+        const float ip_q = abs_sum * rotation_.inv_sqrt_padded();
+        code.ip_quant = (std::isfinite(ip_q) && ip_q > kRaBitQEpsilon) ? ip_q : 1.0f;
 
         return code;
     }
@@ -502,41 +534,76 @@ public:
         state.plane_bytes = padded / 8;
         state.planes.assign(4 * state.plane_bytes, 0);
 
-        float dist_sq = 0.0f;
-        std::vector<float> residual(dim);
+        double dist_sq = 0.0;
+        bool has_non_finite = false;
+        std::vector<double> residual_d(dim);
         for (size_t i = 0; i < dim; ++i) {
-            residual[i] = query[i] - centroid_[i];
-            dist_sq += residual[i] * residual[i];
+            if (!std::isfinite(query[i]) || !std::isfinite(centroid_[i])) {
+                has_non_finite = true;
+                break;
+            }
+            const double r = static_cast<double>(query[i]) - static_cast<double>(centroid_[i]);
+            residual_d[i] = r;
+            dist_sq += r * r;
         }
-        state.dist_to_centroid = std::sqrt(dist_sq);
-
-        if (state.dist_to_centroid <= kRaBitQEpsilon) {
+        if (has_non_finite || !std::isfinite(dist_sq)) {
             state.dist_to_centroid = 0.0f;
             return state;
         }
+        const double dist_d = std::sqrt(dist_sq);
+        if (!std::isfinite(dist_d) || dist_d <= static_cast<double>(kRaBitQEpsilon) ||
+            dist_d > static_cast<double>(std::numeric_limits<float>::max())) {
+            state.dist_to_centroid = 0.0f;
+            return state;
+        }
+        state.dist_to_centroid = static_cast<float>(dist_d);
 
-        const float inv_dist = 1.0f / state.dist_to_centroid;
+        const double inv_dist = 1.0 / dist_d;
+        std::vector<float> residual(dim);
         for (size_t i = 0; i < dim; ++i) {
-            residual[i] *= inv_dist;
+            residual[i] = static_cast<float>(residual_d[i] * inv_dist);
         }
 
         std::vector<float> rotated(padded);
         rotation_.apply(std::span<const float>(residual), std::span<float>(rotated));
 
-        float vl = rotated[0];
-        float vr = rotated[0];
-        for (size_t i = 1; i < padded; ++i) {
-            vl = std::min(vl, rotated[i]);
-            vr = std::max(vr, rotated[i]);
+        bool has_finite_rot = false;
+        float vl = 0.0f;
+        float vr = 0.0f;
+        for (size_t i = 0; i < padded; ++i) {
+            if (!std::isfinite(rotated[i])) {
+                continue;
+            }
+            if (!has_finite_rot) {
+                vl = rotated[i];
+                vr = rotated[i];
+                has_finite_rot = true;
+            } else {
+                vl = std::min(vl, rotated[i]);
+                vr = std::max(vr, rotated[i]);
+            }
         }
-        state.vl = vl;
-        state.delta = (vr - vl) / 15.0f;
+        if (!has_finite_rot) {
+            state.dist_to_centroid = 0.0f;
+            return state;
+        }
 
-        const float inv_delta = state.delta > 0.0f ? 1.0f / state.delta : 0.0f;
+        const double range = static_cast<double>(vr) - static_cast<double>(vl);
+        state.vl = vl;
+        state.delta =
+            (std::isfinite(range) && range > 0.0) ? static_cast<float>(range / 15.0) : 0.0f;
+
+        const double inv_delta = (std::isfinite(range) && range > 0.0) ? (15.0 / range) : 0.0;
         uint64_t sum_u = 0;
         for (size_t i = 0; i < padded; ++i) {
-            const float scaled = (rotated[i] - vl) * inv_delta;
-            const int u = std::clamp(static_cast<int>(scaled + 0.5f), 0, 15);
+            double scaled = 0.0;
+            if (std::isfinite(rotated[i])) {
+                scaled = (static_cast<double>(rotated[i]) - static_cast<double>(vl)) * inv_delta;
+                if (!std::isfinite(scaled)) {
+                    scaled = 0.0;
+                }
+            }
+            const int u = static_cast<int>(std::clamp(std::floor(scaled + 0.5), 0.0, 15.0));
             sum_u += static_cast<uint64_t>(u);
             for (size_t j = 0; j < 4; ++j) {
                 if ((u >> j) & 1) {
@@ -557,6 +624,9 @@ public:
                                              const RaBitQCode& code) const {
         const float qd = query.dist_to_centroid;
         const float cd = code.dist_to_centroid;
+        if (!std::isfinite(qd) || !std::isfinite(cd)) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
         if (qd <= 0.0f || cd <= 0.0f) {
             return std::sqrt(std::max(0.0f, qd * qd + cd * cd));
         }
@@ -571,7 +641,9 @@ public:
             query.vl * static_cast<float>(pc) + query.delta * static_cast<float>(su);
         const float ip_xq =
             (2.0f * sum_selected - query.sum_q) * rotation_.inv_sqrt_padded();
-        const float est = std::clamp(ip_xq / code.ip_quant, -1.0f, 1.0f);
+        const float ip_q =
+            (std::isfinite(code.ip_quant) && code.ip_quant > kRaBitQEpsilon) ? code.ip_quant : 1.0f;
+        const float est = std::clamp(ip_xq / ip_q, -1.0f, 1.0f);
 
         const float dist_sq = qd * qd + cd * cd - 2.0f * qd * cd * est;
         return std::sqrt(std::max(0.0f, dist_sq));

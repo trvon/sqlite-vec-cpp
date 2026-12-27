@@ -3,11 +3,7 @@
 
 benchmark_dep = dependency('benchmark', required: false)
 
-# Optional cpp_args (only used when building within YAMS)
 cpp_args_list = []
-if meson.is_subproject()
-  cpp_args_list = cpp_args
-endif
 
 if benchmark_dep.found()
   distance_benchmark_exe = executable(

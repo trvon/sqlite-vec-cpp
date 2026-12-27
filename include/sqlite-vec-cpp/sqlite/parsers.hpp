@@ -4,6 +4,8 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,31 +65,81 @@ template <typename T> Result<std::vector<T>> parse_json_array(std::string_view j
 
         // Parse number
         T value{};
-        const char* start = &json_str[i];
+        const char* start = json_str.data() + i;
+        const char* const json_end = json_str.data() + json_str.size();
 
         if constexpr (std::is_floating_point_v<T>) {
-            // Use strtod for floating point
-            char* endptr = nullptr;
-            double parsed = std::strtod(start, &endptr);
+            // Bounded scan to the next JSON delimiter so we never read past json_str.size().
+            std::size_t tok_end_idx = i;
+            while (tok_end_idx < json_str.size() && !is_json_space(json_str[tok_end_idx]) &&
+                   json_str[tok_end_idx] != ',' && json_str[tok_end_idx] != ']') {
+                ++tok_end_idx;
+            }
 
-            if (endptr == start) {
+            std::string_view token = json_str.substr(i, tok_end_idx - i);
+            if (token.empty()) {
                 return err<std::vector<T>>(Error::invalid_argument(
                     "Failed to parse number in JSON array at position " + std::to_string(i)));
             }
 
+            // Reject hex floats (0x/0X) and any non-JSON characters before parsing.
+            for (char ch : token) {
+                if (ch == 'x' || ch == 'X') {
+                    return err<std::vector<T>>(Error::invalid_argument(
+                        "Hexadecimal floats are not allowed in JSON array at position " +
+                        std::to_string(i)));
+                }
+            }
+
+            double parsed = 0.0;
+            bool parse_ok = false;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+            {
+                auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), parsed,
+                                                 std::chars_format::general);
+                parse_ok = (ec == std::errc{} && ptr == token.data() + token.size());
+            }
+#else
+            {
+                char stack_buf[128];
+                std::string heap_buf;
+                const char* c_tok = nullptr;
+                if (token.size() < sizeof(stack_buf)) {
+                    std::memcpy(stack_buf, token.data(), token.size());
+                    stack_buf[token.size()] = '\0';
+                    c_tok = stack_buf;
+                } else {
+                    heap_buf.assign(token.data(), token.size());
+                    c_tok = heap_buf.c_str();
+                }
+                char* endptr = nullptr;
+                parsed = std::strtod(c_tok, &endptr);
+                parse_ok = (endptr == c_tok + token.size());
+            }
+#endif
+
+            if (!parse_ok || !std::isfinite(parsed)) {
+                return err<std::vector<T>>(Error::invalid_argument(
+                    "Failed to parse finite number in JSON array at position " +
+                    std::to_string(i)));
+            }
+
             value = static_cast<T>(parsed);
-            i += (endptr - start);
+            if (!std::isfinite(value)) {
+                return err<std::vector<T>>(Error::invalid_argument(
+                    "Floating-point overflow in JSON array at position " + std::to_string(i)));
+            }
+            i = tok_end_idx;
         } else {
             // Use from_chars for integers (C++17)
-            const char* end = start + (json_str.size() - i);
-            auto [ptr, ec] = std::from_chars(start, end, value);
+            auto [ptr, ec] = std::from_chars(start, json_end, value);
 
             if (ec != std::errc{}) {
                 return err<std::vector<T>>(Error::invalid_argument(
                     "Failed to parse integer in JSON array at position " + std::to_string(i)));
             }
 
-            i += (ptr - start);
+            i += static_cast<std::size_t>(ptr - start);
         }
 
         result.push_back(value);

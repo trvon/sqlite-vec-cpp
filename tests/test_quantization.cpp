@@ -967,6 +967,60 @@ void test_concurrent_insert_snapshot_staleness() {
     std::cout << "  PASS: concurrent insert invalidates mid-insert snapshot" << std::endl;
 }
 
+void test_quantized_filtered_deleted_and_parallel_stale() {
+    std::cout << "Testing quantized filtered/deleted full-k and build_parallel staleness..."
+              << std::endl;
+
+    static_assert(std::is_same_v<decltype(RaBitQCode::code_popcount), uint32_t>);
+    static_assert(std::is_same_v<decltype(RaBitQStore::code_popcount), std::vector<uint32_t>>);
+
+    constexpr size_t dim = 32;
+    constexpr size_t k = 8;
+    HNSWIndex<float, L2Metric<float>> index;
+    std::vector<float> query(dim, 0.0f);
+
+    for (size_t i = 0; i < 150; ++i) {
+        std::vector<float> v(dim);
+        const float r = (i < 40) ? 0.02f : 1.5f + static_cast<float>(i - 40) * 0.01f;
+        for (size_t d = 0; d < dim; ++d) {
+            v[d] = r * (d == 0 ? 1.0f : 0.01f * static_cast<float>(d));
+        }
+        index.insert_single_threaded(i, std::span<const float>(v));
+    }
+
+    HNSWQuantizedSearch<float, L2Metric<float>>::Config qcfg;
+    qcfg.quantization = QuantizationType::LVQ8;
+    qcfg.rerank_factor = 2;
+    HNSWQuantizedSearch<float, L2Metric<float>> qsearch(index, qcfg);
+    qsearch.build_quantization();
+    assert(!qsearch.is_stale());
+
+    // Filter out closest 40 vectors (> ef * rerank_factor)
+    auto filter = [](size_t id) { return id >= 40; };
+    auto res = qsearch.search_with_filter(std::span<const float>(query), k, 12, filter);
+    assert(res.size() == k);
+    for (const auto& [id, dist] : res) {
+        assert(id >= 40);
+        assert(std::isfinite(dist));
+    }
+
+    // Batched build_parallel must mark quantized search stale
+    std::mt19937 rng(4242);
+    std::vector<std::vector<float>> extra_vecs;
+    std::vector<std::span<const float>> extra_spans;
+    std::vector<size_t> extra_ids;
+    for (size_t i = 0; i < 20; ++i) {
+        extra_vecs.push_back(generate_vector(dim, rng));
+        extra_spans.emplace_back(extra_vecs.back());
+        extra_ids.push_back(150 + i);
+    }
+    index.build_parallel(std::span<const size_t>(extra_ids),
+                         std::span<const std::span<const float>>(extra_spans), 2, 8);
+    assert(qsearch.is_stale());
+
+    std::cout << "  PASS: quantized filtered full-k and build_parallel staleness work" << std::endl;
+}
+
 // ========== Main ==========
 
 int main() {
@@ -998,6 +1052,7 @@ int main() {
     test_two_stage_vs_baseline_regression();
     test_two_stage_memory_savings();
     test_two_stage_with_filter();
+    test_quantized_filtered_deleted_and_parallel_stale();
     test_two_stage_empty_index();
     test_two_stage_none_fallback();
     test_two_stage_stale_detection();

@@ -3,6 +3,8 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <new>
 #include <numeric>
 #include "../distances/l2.hpp"
 #include "context.hpp"
@@ -14,7 +16,7 @@ namespace sqlite_vec_cpp::sqlite {
 
 /// SQLite function: vec_f32(json_or_blob) -> float32 vector blob
 /// Simple version WITHOUT subtype for vec0 virtual table compatibility
-inline void vec_f32_simple(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+inline void vec_f32_simple_impl(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
     Context context(ctx);
 
     if (argc != 1) {
@@ -481,50 +483,150 @@ inline void vec_quantize_binary_impl(sqlite3_context* ctx, int argc, sqlite3_val
     context.result_blob_with_subtype(blob_data, static_cast<unsigned int>(VectorElementType::Bit));
 }
 
-// C-style wrappers for SQLite registration
+// C-style wrappers for SQLite registration (never unwind C++ exceptions across C frames)
 extern "C" {
+inline void vec_f32_simple(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    try {
+        vec_f32_simple_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_f32_simple: unknown C++ exception", -1);
+    }
+}
+
 inline void vec_f32(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_f32_impl(ctx, argc, argv);
+    try {
+        vec_f32_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_f32: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_int8(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_int8_impl(ctx, argc, argv);
+    try {
+        vec_int8_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_int8: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_bit(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_bit_impl(ctx, argc, argv);
+    try {
+        vec_bit_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_bit: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_length(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_length_impl(ctx, argc, argv);
+    try {
+        vec_length_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_length: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_type(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_type_impl(ctx, argc, argv);
+    try {
+        vec_type_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_type: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_to_json(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_to_json_impl(ctx, argc, argv);
+    try {
+        vec_to_json_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_to_json: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_add(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_add_impl(ctx, argc, argv);
+    try {
+        vec_add_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_add: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_sub(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_sub_impl(ctx, argc, argv);
+    try {
+        vec_sub_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_sub: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_normalize(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_normalize_impl(ctx, argc, argv);
+    try {
+        vec_normalize_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_normalize: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_slice(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_slice_impl(ctx, argc, argv);
+    try {
+        vec_slice_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_slice: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_quantize_binary(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_quantize_binary_impl(ctx, argc, argv);
+    try {
+        vec_quantize_binary_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_quantize_binary: unknown C++ exception", -1);
+    }
 }
 }
 

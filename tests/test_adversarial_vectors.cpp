@@ -19,6 +19,8 @@
 #include <sqlite-vec-cpp/index/hnsw.hpp>
 #include <sqlite-vec-cpp/quantization/lvq.hpp>
 #include <sqlite-vec-cpp/quantization/rabitq.hpp>
+#include <sqlite-vec-cpp/utils/float16.hpp>
+#include <sqlite-vec-cpp/vector_view.hpp>
 
 using namespace sqlite_vec_cpp::distances;
 using namespace sqlite_vec_cpp::index;
@@ -224,6 +226,118 @@ void test_rabitq_hostile_encode() {
     std::cout << "  ✓ RaBitQ encode survives hostile inputs" << std::endl;
 }
 
+void test_hnsw_nan_never_wins_top1() {
+    std::cout << "Adversarial 7: HNSW rejects NaN distances (never clamped to 0.0f)..."
+              << std::endl;
+
+    HNSWIndex<float, L2Metric<float>> index;
+    auto target = normal_vector(kDim, 77);
+    index.insert(0, std::span<const float>(target));
+
+    std::vector<float> nan_vec(kDim, kNaN);
+    index.insert(1, std::span<const float>(nan_vec));
+
+    for (size_t i = 2; i < 40; ++i) {
+        auto v = normal_vector(kDim, static_cast<uint32_t>(200 + i));
+        index.insert(i, std::span<const float>(v));
+    }
+
+    auto results = index.search(std::span<const float>(target), 10, 50);
+    assert(!results.empty());
+    assert(results[0].first == 0);
+    assert(results[0].second < 1e-5f);
+    for (const auto& [id, dist] : results) {
+        assert(id != 1 && "NaN vector must not appear in finite-query results");
+        assert(std::isfinite(dist));
+    }
+
+    auto rm_results = index.search_read_mostly(std::span<const float>(target), 10, 50);
+    assert(!rm_results.empty());
+    assert(rm_results[0].first == 0);
+    for (const auto& [id, dist] : rm_results) {
+        assert(id != 1);
+        assert(std::isfinite(dist));
+    }
+
+    std::cout << "  ✓ NaN distances rejected before clamping in HNSW" << std::endl;
+}
+
+void test_fp16_nan_and_rounding() {
+    std::cout << "Adversarial 8: FP16 preserves NaN and rounds-to-nearest-even..." << std::endl;
+
+    using sqlite_vec_cpp::utils::float16_t;
+
+    float16_t h_nan = float16_t::from_float(kNaN);
+    assert(std::isnan(h_nan.to_float()));
+    assert((h_nan.bits & 0x7C00u) == 0x7C00u && (h_nan.bits & 0x03FFu) != 0);
+
+    float16_t h_pinf = float16_t::from_float(kInf);
+    assert(std::isinf(h_pinf.to_float()) && h_pinf.to_float() > 0.0f);
+
+    float16_t h_ninf = float16_t::from_float(-kInf);
+    assert(std::isinf(h_ninf.to_float()) && h_ninf.to_float() < 0.0f);
+
+    // Round-to-nearest-even: 1.0f + 0.5 ULP (1/2048) ties to even (1.0f -> 0x3C00),
+    // while 1.0f + 1.5 ULP (3/2048) ties to even (1.0f + 2 ULP -> 0x3C02).
+    float16_t tie_even_down = float16_t::from_float(1.0f + 1.0f / 2048.0f);
+    assert(tie_even_down.bits == 0x3C00u);
+    float16_t tie_even_up = float16_t::from_float(1.0f + 3.0f / 2048.0f);
+    assert(tie_even_up.bits == 0x3C02u);
+
+    std::cout << "  ✓ FP16 preserves NaN/Inf and uses round-to-nearest-even" << std::endl;
+}
+
+void test_vector_view_alignment_check() {
+    std::cout << "Adversarial 9: vector_view_from_blob rejects misaligned pointers..." << std::endl;
+
+    alignas(16) uint8_t buf[32] = {};
+    // Aligned access succeeds
+    auto aligned_view = sqlite_vec_cpp::vector_view_from_blob<float>(buf, 16);
+    assert(aligned_view.size() == 4);
+
+    // Misaligned pointer (+1 byte) must throw std::invalid_argument
+    bool threw_misaligned = false;
+    try {
+        (void)sqlite_vec_cpp::vector_view_from_blob<float>(buf + 1, 16);
+    } catch (const std::invalid_argument&) {
+        threw_misaligned = true;
+    }
+    assert(threw_misaligned);
+
+    // vector_from_blob copies safely from misaligned pointer
+    auto copied = sqlite_vec_cpp::vector_from_blob<float>(buf + 1, 16);
+    assert(copied.size() == 4);
+
+    std::cout << "  ✓ vector_view_from_blob enforces alignment" << std::endl;
+}
+
+void test_lvq_and_rabitq_extreme_safety() {
+    std::cout << "Adversarial 10: LVQ & RaBitQ extreme/tiny-scale/NaN safety..." << std::endl;
+
+    // Tiny scale (near-constant vector): fused L2 must not overflow 1/scale
+    std::vector<float> tiny_spread(kDim, 1.0f);
+    tiny_spread[0] = 1.0f + 1e-20f;
+    auto q8 = LVQ8::encode(std::span<const float>(tiny_spread));
+    auto q4 = LVQ4::encode(std::span<const float>(tiny_spread));
+    std::vector<float> query(kDim, 2.0f);
+    float d8 = LVQ8::l2_distance(std::span<const float>(query), q8);
+    float d4 = LVQ4::l2_distance(std::span<const float>(query), q4, kDim);
+    assert(std::isfinite(d8) && std::abs(d8 - std::sqrt(static_cast<float>(kDim))) < 1e-2f);
+    assert(std::isfinite(d4) && std::abs(d4 - std::sqrt(static_cast<float>(kDim))) < 1e-2f);
+
+    // RaBitQ prepare_query + estimate_l2_distance on hostile inputs
+    RaBitQ rq(std::vector<float>(kDim, 0.0f));
+    auto ref = normal_vector(kDim, 99);
+    auto ref_code = rq.encode(std::span<const float>(ref));
+    for (const auto& h : adversarial_vectors()) {
+        auto qs = rq.prepare_query(std::span<const float>(h));
+        float d = rq.estimate_l2_distance(qs, ref_code);
+        assert(std::isfinite(d) && d >= 0.0f);
+    }
+
+    std::cout << "  ✓ LVQ tiny-scale & RaBitQ hostile query paths are safe" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -235,6 +349,10 @@ int main() {
     test_hnsw_with_hostile_inserts();
     test_lvq_hostile_encode();
     test_rabitq_hostile_encode();
+    test_hnsw_nan_never_wins_top1();
+    test_fp16_nan_and_rounding();
+    test_vector_view_alignment_check();
+    test_lvq_and_rabitq_extreme_safety();
 
     std::cout << "=== All adversarial vector tests passed ===" << std::endl;
     return 0;

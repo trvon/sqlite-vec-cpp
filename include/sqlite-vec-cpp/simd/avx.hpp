@@ -1,13 +1,56 @@
 #pragma once
 
-#ifdef SQLITE_VEC_ENABLE_AVX
-
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <immintrin.h>
+#include <limits>
 #include <span>
 
+#if defined(SQLITE_VEC_ENABLE_AVX) || defined(SQLITE_VEC_ENABLE_AVX2)
+#include <immintrin.h>
+#endif
+
+#ifdef SQLITE_VEC_ENABLE_AVX
+
 namespace sqlite_vec_cpp::distances::simd {
+
+inline float cosine_distance_float_rescaled_avx(std::span<const float> a,
+                                                std::span<const float> b) {
+    float max_a = 0.0f;
+    float max_b = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::isnan(a[i]) || std::isnan(b[i])) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+        max_a = std::max(max_a, std::abs(a[i]));
+        max_b = std::max(max_b, std::abs(b[i]));
+    }
+    if (!std::isfinite(max_a) || !std::isfinite(max_b)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    constexpr float kMinNormal = std::numeric_limits<float>::min();
+    if (max_a < kMinNormal || max_b < kMinNormal) {
+        return 1.0f;
+    }
+    const double inv_a = 1.0 / static_cast<double>(max_a);
+    const double inv_b = 1.0 / static_cast<double>(max_b);
+    double dot_d = 0.0;
+    double a_mag_d = 0.0;
+    double b_mag_d = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double av = static_cast<double>(a[i]) * inv_a;
+        const double bv = static_cast<double>(b[i]) * inv_b;
+        dot_d += av * bv;
+        a_mag_d += av * av;
+        b_mag_d += bv * bv;
+    }
+    const double denom_d = std::sqrt(a_mag_d) * std::sqrt(b_mag_d);
+    if (!std::isfinite(denom_d) || denom_d <= 0.0) {
+        return 1.0f;
+    }
+    const double sim = std::clamp(dot_d / denom_d, -1.0, 1.0);
+    return static_cast<float>(1.0 - sim);
+}
 
 inline __m256 avx_fmadd_ps(__m256 a, __m256 b, __m256 c) {
 #ifdef SQLITE_VEC_ENABLE_FMA
@@ -163,11 +206,15 @@ inline float cosine_distance_float_avx(std::span<const float> a, std::span<const
     }
 
     // Compute cosine distance
+    if (!std::isfinite(dot) || !std::isfinite(a_mag) || !std::isfinite(b_mag) || a_mag < 1e-30f ||
+        b_mag < 1e-30f) {
+        return cosine_distance_float_rescaled_avx(a, b);
+    }
     float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
     if (denom < 1e-8f) {
         return 1.0f; // Avoid division by zero
     }
-    return 1.0f - (dot / denom);
+    return 1.0f - std::clamp(dot / denom, -1.0f, 1.0f);
 }
 
 } // namespace sqlite_vec_cpp::distances::simd
@@ -178,13 +225,6 @@ inline float cosine_distance_float_avx(std::span<const float> a, std::span<const
 // AVX2 integer kernels (require AVX2 for _mm256_cvtepi8_epi16, _mm256_madd_epi16)
 // =============================================================================
 #ifdef SQLITE_VEC_ENABLE_AVX2
-
-#ifndef SQLITE_VEC_ENABLE_AVX
-#include <cmath>
-#include <cstdint>
-#include <immintrin.h>
-#include <span>
-#endif
 
 namespace sqlite_vec_cpp::distances::simd {
 
@@ -294,7 +334,7 @@ inline float cosine_distance_int8_avx2(std::span<const std::int8_t> a,
     if (denom < 1e-8f) {
         return 1.0f;
     }
-    return 1.0f - (dot / denom);
+    return 1.0f - std::clamp(dot / denom, -1.0f, 1.0f);
 }
 
 /// AVX2-optimized inner product distance for int8 vectors

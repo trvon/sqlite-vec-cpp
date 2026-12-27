@@ -81,15 +81,35 @@ inline float hamming_distance(std::span<const std::uint8_t> a, std::span<const s
     assert(a.size() == b.size());
     assert(a.size() * CHAR_BIT >= bit_dimensions && "Buffer too small for bit dimensions");
 
-    const std::size_t byte_size = (bit_dimensions + CHAR_BIT - 1) / CHAR_BIT;
+    if (bit_dimensions == 0) {
+        return 0.0f;
+    }
+
+    const std::size_t full_bytes = bit_dimensions / CHAR_BIT;
+    const std::size_t rem_bits = bit_dimensions % CHAR_BIT;
 
     // Optimize for uint64_t if dimensions align
     if (bit_dimensions % 64 == 0) {
-        return hamming_distance_u64_bytes(a.subspan(0, byte_size), b.subspan(0, byte_size));
+        return hamming_distance_u64_bytes(a.subspan(0, full_bytes), b.subspan(0, full_bytes));
     }
 
-    // Fallback to byte-wise lookup table
-    return hamming_distance_u8(a.subspan(0, byte_size), b.subspan(0, byte_size));
+    std::size_t count = 0;
+    const std::size_t u64_bytes = (full_bytes / sizeof(std::uint64_t)) * sizeof(std::uint64_t);
+    for (std::size_t i = 0; i < u64_bytes; i += sizeof(std::uint64_t)) {
+        std::uint64_t lhs = 0;
+        std::uint64_t rhs = 0;
+        std::memcpy(&lhs, a.data() + i, sizeof(lhs));
+        std::memcpy(&rhs, b.data() + i, sizeof(rhs));
+        count += std::popcount(lhs ^ rhs);
+    }
+    for (std::size_t i = u64_bytes; i < full_bytes; ++i) {
+        count += hamming_lookup_table[a[i] ^ b[i]];
+    }
+    if (rem_bits != 0) {
+        const std::uint8_t tail_mask = static_cast<std::uint8_t>((1u << rem_bits) - 1u);
+        count += hamming_lookup_table[(a[full_bytes] ^ b[full_bytes]) & tail_mask];
+    }
+    return static_cast<float>(count);
 }
 
 /// HammingMetric functor (for bitvector types only)

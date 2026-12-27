@@ -473,6 +473,7 @@ public:
         if (nodes_.size() == 1) {
             entry_point_id_.store(id, std::memory_order_relaxed);
             entry_point_layer_.store(layer, std::memory_order_relaxed);
+            mutation_generation_.fetch_add(1, std::memory_order_release);
             return;
         }
 
@@ -492,6 +493,7 @@ public:
             }
             entry_point_id_.store(id, std::memory_order_relaxed);
             entry_point_layer_.store(layer, std::memory_order_relaxed);
+            mutation_generation_.fetch_add(1, std::memory_order_release);
             return;
         }
 
@@ -628,30 +630,35 @@ public:
         for (float& x : mass)
             x /= mass_sum;
 
-        std::vector<const NodeType*> candidate_nodes;
-        candidate_nodes.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            candidate_nodes.push_back(try_get_node(approx_candidates[i].first));
-        }
-
         const size_t tri_count = n * (n - 1) / 2;
         std::vector<float> sims_tri(tri_count, 0.0f);
         std::vector<float> sims_sorted;
         sims_sorted.reserve(tri_count);
-        for (size_t i = 0; i < n; ++i) {
-            for (size_t j = i + 1; j < n; ++j) {
-                float sim = 0.0f;
-                const auto* ni = candidate_nodes[i];
-                const auto* nj = candidate_nodes[j];
-                if (ni && nj) {
-                    const float d = distance_nodes(*ni, *nj);
-                    if (stats) {
-                        ++stats->rerank_evals;
+        {
+            std::shared_lock lock(nodes_mutex_);
+            std::vector<const NodeType*> candidate_nodes;
+            candidate_nodes.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                candidate_nodes.push_back(try_get_node(approx_candidates[i].first));
+            }
+
+            for (size_t i = 0; i < n; ++i) {
+                for (size_t j = i + 1; j < n; ++j) {
+                    float sim = 0.0f;
+                    const auto* ni = candidate_nodes[i];
+                    const auto* nj = candidate_nodes[j];
+                    if (ni && nj) {
+                        const float d = distance_nodes(*ni, *nj);
+                        if (stats) {
+                            ++stats->rerank_evals;
+                        }
+                        if (std::isfinite(d)) {
+                            sim = 1.0f / (1.0f + std::max(0.0f, d));
+                        }
                     }
-                    sim = 1.0f / (1.0f + std::max(0.0f, d));
+                    sims_tri[tri_index(i, j)] = sim;
+                    sims_sorted.push_back(sim);
                 }
-                sims_tri[tri_index(i, j)] = sim;
-                sims_sorted.push_back(sim);
             }
         }
 
@@ -910,6 +917,7 @@ public:
 
         std::atomic<size_t> max_layer{entry_point_layer_.load(std::memory_order_relaxed)};
         std::vector<size_t> node_layers(ids_span.size());
+        StripedLockManager prune_locks;
 
         for (size_t batch = 0; batch < batch_count; ++batch) {
             size_t batch_start = batch * actual_batch_size;
@@ -1024,6 +1032,7 @@ public:
 
                         size_t M_max = (lc == 0) ? config_.M_max_0 : config_.M_max;
                         if (neighbor_ptr->neighbors(lc).size() > M_max) {
+                            auto prune_guard = prune_locks.guard(neighbor_id, lc);
                             prune_connections_batch(neighbor_id, lc);
                         }
                     }
@@ -1047,6 +1056,7 @@ public:
             }
         }
         rebuild_flat_lookup_if_dense_unlocked();
+        mutation_generation_.fetch_add(1, std::memory_order_release);
     }
 
     /// Get number of vectors in index
@@ -1206,6 +1216,21 @@ public:
     /// Get node by ID (for serialization)
     const NodeType* get_node(size_t id) const { return try_get_node(id); }
 
+    /// Thread-safe copy of a node's vector as float32 (acquires nodes_mutex_ shared lock)
+    [[nodiscard]] bool copy_node_vector(size_t id, std::vector<float>& out) const {
+        std::shared_lock lock(nodes_mutex_);
+        const NodeType* node = try_get_node(id);
+        if (!node) {
+            return false;
+        }
+        if constexpr (std::same_as<StorageT, float>) {
+            out.assign(node->vector.begin(), node->vector.end());
+        } else {
+            out = to_float_vector(node->as_span());
+        }
+        return true;
+    }
+
     // ========== Soft Deletion API ==========
 
     /// Mark node as deleted (soft delete)
@@ -1266,7 +1291,7 @@ public:
             if (it == nodes_.end()) {
                 continue;
             }
-            snapshot.push_back(it->second);
+            snapshot.push_back(it->second.clone());
         }
         return snapshot;
     }
@@ -1507,6 +1532,22 @@ private:
         }
     }
 
+    static constexpr size_t kFlatLookupDensityRatio = 4;
+    static constexpr size_t kFlatLookupSlack = 1024;
+    static constexpr size_t kMaxFlatLookupId = 16'777'216;
+
+    [[nodiscard]] bool flat_lookup_allows_id(size_t id) const noexcept {
+        if (id > kMaxFlatLookupId || id == std::numeric_limits<size_t>::max()) {
+            return false;
+        }
+        const size_t max_size = std::numeric_limits<size_t>::max();
+        const size_t dense_limit =
+            nodes_.size() > (max_size - kFlatLookupSlack) / kFlatLookupDensityRatio
+                ? max_size
+                : nodes_.size() * kFlatLookupDensityRatio + kFlatLookupSlack;
+        return id <= dense_limit;
+    }
+
     void rebuild_flat_lookup_if_dense_unlocked() {
         flat_lookup_.clear();
         if (nodes_.empty()) {
@@ -1517,14 +1558,7 @@ private:
                                                                              const auto& rhs) {
                                 return lhs.first < rhs.first;
                             })->first;
-        constexpr size_t kDensityRatio = 4;
-        constexpr size_t kLookupSlack = 1024;
-        const size_t max_size = std::numeric_limits<size_t>::max();
-        const size_t dense_limit =
-            nodes_.size() > (max_size - kLookupSlack) / kDensityRatio
-                ? max_size
-                : nodes_.size() * kDensityRatio + kLookupSlack;
-        if (max_id > dense_limit || max_id == max_size) {
+        if (!flat_lookup_allows_id(max_id)) {
             return;
         }
 
@@ -1536,11 +1570,17 @@ private:
 
     bool is_deleted_unlocked(size_t id) const { return deleted_ids_.contains(id); }
 
-    /// Register node in flat lookup table (call from insert_single_threaded)
+    /// Register node in flat lookup table (call from insert_single_threaded).
+    /// Respects density and max-ID caps to avoid OOM on sparse external IDs.
     void register_flat_lookup(size_t id, NodeType* ptr) {
-        if (id >= flat_lookup_.size()) {
-            flat_lookup_.resize(id + 1, nullptr);
+        if (id < flat_lookup_.size()) {
+            flat_lookup_[id] = ptr;
+            return;
         }
+        if (!flat_lookup_allows_id(id)) {
+            return;
+        }
+        flat_lookup_.resize(id + 1, nullptr);
         flat_lookup_[id] = ptr;
     }
 
@@ -1622,7 +1662,7 @@ private:
         }
 
         auto candidates = beam_search_layer_shared<ReadMostly>(
-            effective_query, current, ef_search, 0, filter_ptr, additional_entries, stats);
+            effective_query, current, ef_search, 0, filter_ptr, additional_entries, stats, k);
 
         if (candidates.size() > k) {
             candidates.resize(k);
@@ -1644,6 +1684,18 @@ private:
             return entry_point;
         size_t current_dense = current_node->dense_id;
         float current_dist = comparable_distance_query_node(query, *current_node);
+        const bool initial_finite = std::isfinite(current_dist);
+        if (!initial_finite) {
+            current_dist = std::numeric_limits<float>::infinity();
+        }
+
+        const bool check_deleted = !deleted_ids_.empty();
+        auto is_active = [&](size_t id) { return !check_deleted || !is_deleted_unlocked(id); };
+        size_t best_active_dense =
+            (initial_finite && is_active(current_node->id)) ? current_dense : kInvalidDenseId;
+        float best_active_dist = (initial_finite && is_active(current_node->id))
+                                     ? current_dist
+                                     : std::numeric_limits<float>::infinity();
 
         bool changed = true;
         while (changed) {
@@ -1667,14 +1719,22 @@ private:
                 if (!neighbor_node)
                     continue;
                 float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
-                if (!(neighbor_dist >= kDistanceEpsilon && neighbor_dist < current_dist))
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon ||
+                    !(neighbor_dist < current_dist))
                     continue;
                 current_dense = neighbor_dense;
                 current_dist = neighbor_dist;
                 changed = true;
+
+                if (is_active(neighbor_node->id) && neighbor_dist < best_active_dist) {
+                    best_active_dense = neighbor_dense;
+                    best_active_dist = neighbor_dist;
+                }
             }
         }
-        const auto* best_node = try_get_node_by_dense(current_dense);
+        const size_t chosen_dense =
+            (best_active_dense != kInvalidDenseId) ? best_active_dense : current_dense;
+        const auto* best_node = try_get_node_by_dense(chosen_dense);
         return best_node ? best_node->id : entry_point;
     }
 
@@ -1703,17 +1763,28 @@ private:
         if (entry_dense >= dense_nodes_.size())
             return {};
 
+        const bool check_deleted = !deleted_ids_.empty();
+        auto is_active = [&](size_t id) { return !check_deleted || !is_deleted_unlocked(id); };
+
         float entry_dist = comparable_distance_query_node(query, *entry_node);
-        candidates.emplace(entry_dist, entry_dense);
         visited.visit(entry_dense);
 
         const float kDistanceEpsilon =
             config_.clamp_negative_distances ? -1e-5f : std::numeric_limits<float>::lowest();
-        if (entry_dist >= kDistanceEpsilon) {
+        if (std::isfinite(entry_dist) && entry_dist >= kDistanceEpsilon) {
             float entry_score =
                 config_.clamp_negative_distances ? std::max(0.0f, entry_dist) : entry_dist;
-            top_candidates.emplace(entry_score, entry_dense);
+            candidates.emplace(entry_score, entry_dense);
+            if (is_active(entry_node->id)) {
+                top_candidates.emplace(entry_score, entry_dense);
+            }
+        } else {
+            // Allow traversal to escape a non-finite entry node without admitting it to results
+            candidates.emplace(std::numeric_limits<float>::max(), entry_dense);
         }
+
+        const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
+        size_t expansions = 0;
 
         while (!candidates.empty()) {
             auto [current_dist, current_dense] = candidates.top();
@@ -1723,10 +1794,13 @@ private:
             if (!current_node)
                 continue;
 
-            if (!top_candidates.empty() && current_dist > top_candidates.top().first &&
-                top_candidates.size() >= ef) {
+            if (top_candidates.size() >= ef && current_dist > top_candidates.top().first) {
                 break;
             }
+            if (top_candidates.size() < ef && expansions >= max_expansions) {
+                break;
+            }
+            ++expansions;
 
             const auto& neighbors = current_node->neighbors_dense_unlocked(layer);
 
@@ -1762,24 +1836,25 @@ private:
                 }
 
                 float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
-                if (neighbor_dist < kDistanceEpsilon)
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
                     continue;
 
-                bool should_explore = top_candidates.empty() || top_candidates.size() < ef ||
-                                      neighbor_dist < top_candidates.top().first;
+                float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
+                                                                : neighbor_dist;
+
+                bool should_explore =
+                    top_candidates.size() < ef || scored < top_candidates.top().first;
 
                 if (should_explore) {
-                    float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
-                                                                    : neighbor_dist;
                     candidates.emplace(scored, neighbor_dense);
                 }
 
-                if (top_candidates.size() < ef || neighbor_dist < top_candidates.top().first) {
-                    float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
-                                                                    : neighbor_dist;
-                    top_candidates.emplace(scored, neighbor_dense);
-                    if (top_candidates.size() > ef) {
-                        top_candidates.pop();
+                if (is_active(neighbor_node->id)) {
+                    if (top_candidates.size() < ef || scored < top_candidates.top().first) {
+                        top_candidates.emplace(scored, neighbor_dense);
+                        if (top_candidates.size() > ef) {
+                            top_candidates.pop();
+                        }
                     }
                 }
             }
@@ -1842,14 +1917,16 @@ private:
         if (neighbors.size() <= M_max)
             return;
 
-        // Collect neighbor distances
+        // Collect neighbor distances (guard non-finite distances before sort)
         std::vector<std::pair<size_t, float>> neighbor_dists;
         neighbor_dists.reserve(neighbors.size());
         for (size_t neighbor : neighbors) {
             const auto* n = try_get_node(neighbor);
             if (!n)
                 continue;
-            neighbor_dists.emplace_back(neighbor, comparable_distance_nodes(node, *n));
+            const float d = comparable_distance_nodes(node, *n);
+            neighbor_dists.emplace_back(
+                neighbor, std::isfinite(d) ? d : std::numeric_limits<float>::max());
         }
 
         std::sort(neighbor_dists.begin(), neighbor_dists.end(),
@@ -1922,13 +1999,17 @@ private:
             return entry_point;
         size_t current_dense = current_node->dense_id;
         float current_dist = comparable_distance_query_node(query, *current_node);
+        const bool initial_finite = std::isfinite(current_dist);
+        if (!initial_finite) {
+            current_dist = std::numeric_limits<float>::infinity();
+        }
 
         auto passes_filter = [&](size_t id) { return !is_deleted_unlocked(id); };
         size_t best_active_dense =
-            passes_filter(current_node->id) ? current_dense : kInvalidDenseId;
-        float best_active_dist = passes_filter(current_node->id)
+            (initial_finite && passes_filter(current_node->id)) ? current_dense : kInvalidDenseId;
+        float best_active_dist = (initial_finite && passes_filter(current_node->id))
                                      ? current_dist
-                                     : std::numeric_limits<float>::max();
+                                     : std::numeric_limits<float>::infinity();
 
         bool changed = true;
         while (changed) {
@@ -1954,7 +2035,8 @@ private:
                     continue;
 
                 float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
-                if (!(neighbor_dist >= kDistanceEpsilon && neighbor_dist < current_dist))
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon ||
+                    !(neighbor_dist < current_dist))
                     continue;
                 current_dense = neighbor_dense;
                 current_dist = neighbor_dist;
@@ -1998,18 +2080,25 @@ private:
         }
 
         float entry_dist = comparable_distance_query_node(query, *entry_node);
-        candidates.emplace(entry_dist, entry_dense);
         visited.visit(entry_dense);
 
         auto passes_filter = [&](size_t id) { return !is_deleted_unlocked(id); };
 
         const float kDistanceEpsilon =
             config_.clamp_negative_distances ? -1e-5f : std::numeric_limits<float>::lowest();
-        if (passes_filter(entry_point) && entry_dist >= kDistanceEpsilon) {
+        if (std::isfinite(entry_dist) && entry_dist >= kDistanceEpsilon) {
             float entry_score =
                 config_.clamp_negative_distances ? std::max(0.0f, entry_dist) : entry_dist;
-            top_candidates.emplace(entry_score, entry_dense);
+            candidates.emplace(entry_score, entry_dense);
+            if (passes_filter(entry_point)) {
+                top_candidates.emplace(entry_score, entry_dense);
+            }
+        } else {
+            candidates.emplace(std::numeric_limits<float>::max(), entry_dense);
         }
+
+        const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
+        size_t expansions = 0;
 
         while (!candidates.empty()) {
             auto [current_dist, current_dense] = candidates.top();
@@ -2019,10 +2108,13 @@ private:
             if (!current_node)
                 continue;
 
-            if (!top_candidates.empty() && current_dist > top_candidates.top().first &&
-                top_candidates.size() >= ef) {
+            if (top_candidates.size() >= ef && current_dist > top_candidates.top().first) {
                 break;
             }
+            if (top_candidates.size() < ef && expansions >= max_expansions) {
+                break;
+            }
+            ++expansions;
 
             auto neighbors = current_node->neighbors_dense(layer);
 
@@ -2054,23 +2146,21 @@ private:
                 }
 
                 float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
-                if (neighbor_dist < kDistanceEpsilon)
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
                     continue;
 
-                bool should_explore = top_candidates.empty() || top_candidates.size() < ef ||
-                                      neighbor_dist < top_candidates.top().first;
+                float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
+                                                                : neighbor_dist;
+
+                bool should_explore =
+                    top_candidates.size() < ef || scored < top_candidates.top().first;
 
                 if (should_explore) {
-                    float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
-                                                                    : neighbor_dist;
                     candidates.emplace(scored, neighbor_dense);
                 }
 
                 if (passes_filter(neighbor_node->id)) {
-                    if (top_candidates.size() < ef || neighbor_dist < top_candidates.top().first) {
-                        float scored = config_.clamp_negative_distances
-                                           ? std::max(0.0f, neighbor_dist)
-                                           : neighbor_dist;
+                    if (top_candidates.size() < ef || scored < top_candidates.top().first) {
                         top_candidates.emplace(scored, neighbor_dense);
                         if (top_candidates.size() > ef) {
                             top_candidates.pop();
@@ -2114,6 +2204,10 @@ private:
         if (stats) {
             ++stats->distance_evals;
         }
+        const bool initial_finite = std::isfinite(current_dist);
+        if (!initial_finite) {
+            current_dist = std::numeric_limits<float>::infinity();
+        }
 
         const bool check_deleted = !deleted_ids_.empty();
         auto passes_filter = [&](size_t id) {
@@ -2122,10 +2216,10 @@ private:
             return !filter || (*filter)(id);
         };
         size_t best_active_dense =
-            passes_filter(initial_node->id) ? current_dense : kInvalidDenseId;
-        float best_active_dist = passes_filter(initial_node->id)
+            (initial_finite && passes_filter(initial_node->id)) ? current_dense : kInvalidDenseId;
+        float best_active_dist = (initial_finite && passes_filter(initial_node->id))
                                      ? current_dist
-                                     : std::numeric_limits<float>::max();
+                                     : std::numeric_limits<float>::infinity();
 
         bool changed = true;
         while (changed) {
@@ -2159,7 +2253,8 @@ private:
                 if (stats) {
                     ++stats->distance_evals;
                 }
-                if (!(neighbor_dist >= kDistanceEpsilon && neighbor_dist < current_dist))
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon ||
+                    !(neighbor_dist < current_dist))
                     continue;
                 current_dense = neighbor_dense;
                 current_dist = neighbor_dist;
@@ -2201,7 +2296,10 @@ private:
     beam_search_layer_shared(std::span<const float> query, size_t entry_point, size_t ef,
                              size_t layer, const FilterFn* filter,
                              std::span<const size_t> additional_entry_points = {},
-                             SearchStats* stats = nullptr) const {
+                             SearchStats* stats = nullptr, size_t min_results = 0) const {
+        if (min_results == 0) {
+            min_results = ef;
+        }
         auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
         std::vector<std::pair<float, size_t>> top_storage;
         top_storage.reserve(ef + 1);
@@ -2235,7 +2333,8 @@ private:
 
         // Note: entry_dist can be slightly negative due to floating-point error
         // (e.g., cosine distance of identical vectors = 1 - 1.0000001 = -1e-7)
-        // We allow small negative values to avoid missing exact matches.
+        // We allow small negative values to avoid missing exact matches, while
+        // explicitly rejecting non-finite distances before clamping.
         const float kDistanceEpsilon =
             config_.clamp_negative_distances ? -1e-5f : std::numeric_limits<float>::lowest();
         const auto add_entry_point = [&](size_t id) {
@@ -2248,13 +2347,15 @@ private:
             if (stats) {
                 ++stats->distance_evals;
             }
-            if (distance < kDistanceEpsilon) {
+            const size_t dense_id = node->dense_id;
+            visited.visit(dense_id);
+            if (!std::isfinite(distance) || distance < kDistanceEpsilon) {
+                // Allow traversal out of a non-finite entry point without admitting it to results
+                candidates.emplace(std::numeric_limits<float>::max(), dense_id);
                 return;
             }
             const float score =
                 config_.clamp_negative_distances ? std::max(0.0f, distance) : distance;
-            const size_t dense_id = node->dense_id;
-            visited.visit(dense_id);
             candidates.emplace(score, dense_id);
             exploration_bound.emplace(score, dense_id);
             if (exploration_bound.size() > ef) {
@@ -2277,6 +2378,11 @@ private:
             return {};
         }
 
+        // Bounded expansion cap for sparse filters / heavily deleted graphs when
+        // top_candidates has not yet reached min_results.
+        const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
+        size_t expansions = 0;
+
         while (!candidates.empty()) {
             auto [current_dist, current_dense] = candidates.top();
             candidates.pop();
@@ -2285,10 +2391,15 @@ private:
             if (!current_node)
                 continue;
 
-            if (!exploration_bound.empty() && current_dist > exploration_bound.top().first &&
-                exploration_bound.size() >= ef) {
+            const bool have_enough = top_candidates.size() >= min_results;
+            if (have_enough && exploration_bound.size() >= ef &&
+                current_dist > exploration_bound.top().first) {
                 break;
             }
+            if (!have_enough && expansions >= max_expansions) {
+                break;
+            }
+            ++expansions;
             if (stats) {
                 ++stats->hops;
             }
@@ -2329,29 +2440,29 @@ private:
                 if (stats) {
                     ++stats->distance_evals;
                 }
-                if (neighbor_dist < kDistanceEpsilon)
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
                     continue;
 
-                bool should_explore = exploration_bound.size() < ef ||
-                                      neighbor_dist < exploration_bound.top().first;
+                const float score = config_.clamp_negative_distances
+                                        ? std::max(0.0f, neighbor_dist)
+                                        : neighbor_dist;
+
+                const bool need_more = top_candidates.size() < min_results;
+                const bool should_explore =
+                    need_more || exploration_bound.size() < ef ||
+                    score < exploration_bound.top().first;
 
                 if (should_explore) {
-                    float candidate_score = config_.clamp_negative_distances
-                                                ? std::max(0.0f, neighbor_dist)
-                                                : neighbor_dist;
-                    candidates.emplace(candidate_score, neighbor_dense);
-                    exploration_bound.emplace(candidate_score, neighbor_dense);
+                    candidates.emplace(score, neighbor_dense);
+                    exploration_bound.emplace(score, neighbor_dense);
                     if (exploration_bound.size() > ef) {
                         exploration_bound.pop();
                     }
                 }
 
                 if (passes_filter(neighbor_node->id)) {
-                    if (top_candidates.size() < ef || neighbor_dist < top_candidates.top().first) {
-                        float top_score = config_.clamp_negative_distances
-                                              ? std::max(0.0f, neighbor_dist)
-                                              : neighbor_dist;
-                        top_candidates.emplace(top_score, neighbor_dense);
+                    if (top_candidates.size() < ef || score < top_candidates.top().first) {
+                        top_candidates.emplace(score, neighbor_dense);
                         if (top_candidates.size() > ef) {
                             top_candidates.pop();
                         }
@@ -2442,7 +2553,8 @@ private:
 
         // Stage 2: Beam search at layer 0 using quantized distances (returns (dense_id, approx_d))
         auto approx_candidates = beam_search_layer_quantized(
-            effective_query, current, expanded_ef, 0, filter_ptr, approx_dist, prefetch_fn, stats);
+            effective_query, current, expanded_ef, 0, filter_ptr, approx_dist, prefetch_fn, stats,
+            k);
 
         // Stage 3: Rerank with exact FP32 distances via direct dense_nodes_ index
         std::vector<std::pair<size_t, float>> reranked;
@@ -2457,6 +2569,8 @@ private:
             if (stats) {
                 ++stats->rerank_evals;
             }
+            if (!std::isfinite(exact_dist))
+                continue;
             reranked.emplace_back(node->id, exact_dist);
         }
 
@@ -2482,7 +2596,11 @@ private:
     std::vector<std::pair<size_t, float>>
     beam_search_layer_quantized(std::span<const float> query, size_t entry_point, size_t ef,
                                 size_t layer, const FilterFn* filter, ApproxDistFn&& approx_dist,
-                                PrefetchFn&& prefetch_fn, SearchStats* stats = nullptr) const {
+                                PrefetchFn&& prefetch_fn, SearchStats* stats = nullptr,
+                                size_t min_results = 0) const {
+        if (min_results == 0) {
+            min_results = ef;
+        }
         auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
         std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
                             decltype(cmp)>
@@ -2510,7 +2628,6 @@ private:
         if (stats) {
             ++stats->distance_evals;
         }
-        candidates.emplace(entry_dist, entry_dense);
         visited.visit(entry_dense);
 
         const bool check_deleted = !deleted_ids_.empty();
@@ -2528,16 +2645,22 @@ private:
         const float kDistanceEpsilon =
             config_.clamp_negative_distances ? -1e-5f : std::numeric_limits<float>::lowest();
 
-        if (entry_dist >= kDistanceEpsilon) {
+        if (std::isfinite(entry_dist) && entry_dist >= kDistanceEpsilon) {
             float score =
                 config_.clamp_negative_distances ? std::max(0.0f, entry_dist) : entry_dist;
+            candidates.emplace(score, entry_dense);
             exploration_bound.emplace(score, entry_dense);
             if (passes_filter_dense(entry_dense)) {
                 top_candidates.emplace(score, entry_dense);
             } else if (stats) {
                 ++stats->filter_rejections;
             }
+        } else {
+            candidates.emplace(std::numeric_limits<float>::max(), entry_dense);
         }
+
+        const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
+        size_t expansions = 0;
 
         while (!candidates.empty()) {
             auto [current_dist, current_dense] = candidates.top();
@@ -2547,10 +2670,15 @@ private:
             if (!current_node)
                 continue;
 
-            if (!exploration_bound.empty() && current_dist > exploration_bound.top().first &&
-                exploration_bound.size() >= ef) {
+            const bool have_enough = top_candidates.size() >= min_results;
+            if (have_enough && exploration_bound.size() >= ef &&
+                current_dist > exploration_bound.top().first) {
                 break;
             }
+            if (!have_enough && expansions >= max_expansions) {
+                break;
+            }
+            ++expansions;
             if (stats) {
                 ++stats->hops;
             }
@@ -2588,15 +2716,19 @@ private:
                 if (stats) {
                     ++stats->distance_evals;
                 }
-                if (neighbor_dist < kDistanceEpsilon)
+                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
                     continue;
 
-                bool should_explore = exploration_bound.size() < ef ||
-                                      neighbor_dist < exploration_bound.top().first;
+                const float score = config_.clamp_negative_distances
+                                        ? std::max(0.0f, neighbor_dist)
+                                        : neighbor_dist;
+
+                const bool need_more = top_candidates.size() < min_results;
+                const bool should_explore =
+                    need_more || exploration_bound.size() < ef ||
+                    score < exploration_bound.top().first;
 
                 if (should_explore) {
-                    float score = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
-                                                                   : neighbor_dist;
                     candidates.emplace(score, neighbor_dense);
                     exploration_bound.emplace(score, neighbor_dense);
                     if (exploration_bound.size() > ef) {
@@ -2605,11 +2737,8 @@ private:
                 }
 
                 if (passes_filter_dense(neighbor_dense)) {
-                    if (top_candidates.size() < ef || neighbor_dist < top_candidates.top().first) {
-                        float top_score = config_.clamp_negative_distances
-                                              ? std::max(0.0f, neighbor_dist)
-                                              : neighbor_dist;
-                        top_candidates.emplace(top_score, neighbor_dense);
+                    if (top_candidates.size() < ef || score < top_candidates.top().first) {
+                        top_candidates.emplace(score, neighbor_dense);
                         if (top_candidates.size() > ef) {
                             top_candidates.pop();
                         }
@@ -2679,13 +2808,15 @@ private:
         if (neighbors.size() <= M_max)
             return;
 
-        // Collect neighbor distances and sort by distance
+        // Collect neighbor distances and sort by distance (guard non-finite distances)
         std::vector<std::pair<size_t, float>> neighbor_dists;
         neighbor_dists.reserve(neighbors.size());
         for (size_t neighbor : neighbors) {
             if (!try_get_node(neighbor))
                 continue;
-            neighbor_dists.emplace_back(neighbor, distance(node_id, neighbor));
+            const float d = distance(node_id, neighbor);
+            neighbor_dists.emplace_back(
+                neighbor, std::isfinite(d) ? d : std::numeric_limits<float>::max());
         }
 
         std::sort(neighbor_dists.begin(), neighbor_dists.end(),

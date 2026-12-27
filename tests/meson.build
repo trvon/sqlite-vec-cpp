@@ -1,13 +1,38 @@
 # Tests
 
-test_cpp_args = []
-if cpp.get_id() != 'msvc'
-  test_cpp_args = [
+# Keep assert() active in release/debugoptimized test builds so all test
+# assertions always execute and avoid unused-variable noise.
+test_cpp_args = ['-DSQLITE_VEC_TESTING=1']
+if cpp.get_id() == 'msvc' or cpp.get_id() == 'clang-cl'
+  test_cpp_args += ['/UNDEBUG']
+else
+  test_cpp_args += [
+    '-UNDEBUG',
     '-Wno-unused-but-set-variable',
     '-Wno-unused-parameter',
     '-Wno-unused-variable',
   ]
 endif
+
+_san_tests = '@0@'.format(get_option('b_sanitize'))
+if _san_tests.contains('address')
+  add_test_setup('asan',
+    env: {
+      'ASAN_OPTIONS': 'detect_stack_use_after_return=1:abort_on_error=1:halt_on_error=1:print_stacktrace=1',
+      'UBSAN_OPTIONS': 'print_stacktrace=1:halt_on_error=1',
+    },
+    is_default: true,
+  )
+elif _san_tests.contains('thread')
+  add_test_setup('tsan',
+    env: {
+      'TSAN_OPTIONS': 'halt_on_error=1:second_deadlock_stack=1:history_size=4',
+    },
+    is_default: true,
+  )
+endif
+
+threads_dep = dependency('threads')
 
 test_concepts = executable(
   'test_concepts',
@@ -35,14 +60,10 @@ test_utils = executable(
 
 test_sqlite_functions = executable(
   'test_sqlite_functions',
-  'test_sqlite_functions.cpp',
+  ['test_sqlite_functions.cpp', '../src/sqlite_vec_c_api.cpp'],
   include_directories: inc_dirs,
-  sources: [
-    'test_sqlite_functions.cpp',
-    '../src/sqlite_vec_c_api.cpp',
-  ],
   dependencies: [sqlite3_dep],
-  cpp_args: test_cpp_args + ['-DSQLITE_VEC_CPP_ENABLED', '-DSQLITE_VEC_CPP_TESTING'],
+  cpp_args: test_cpp_args + ['-DSQLITE_VEC_CPP_TESTING'],
 )
 
 test_batch_distance = executable(
@@ -73,8 +94,7 @@ test_tls_linkage = executable(
 )
 
 # Detect if sanitizers are enabled (TSAN/ASAN add significant overhead)
-# Meson doesn't expose b_sanitize directly, so we check compiler args
-is_sanitized = get_option('b_sanitize') != 'none'
+is_sanitized = _san_tests not in ['none', '[]', '']
 # Headroom matters: the TSAN suite has been observed at ~690s and the
 # coverage/Windows suites at ~200s when healthy, so the old 900/300 limits
 # left almost no margin on slow shared runners.
@@ -118,25 +138,23 @@ test('Adversarial Vectors (NaN/Inf/Zero)', test_adversarial_vectors, timeout: 12
 test_overflow = executable(
   'test_overflow',
   'test_overflow.cpp',
-  include_directories: inc_dirs,
-  sources: [
-    'test_overflow.cpp',
-    '../src/sqlite_vec_c_api.cpp',
-  ],
-  dependencies: [sqlite3_dep],
-  cpp_args: test_cpp_args + ['-DSQLITE_VEC_CPP_ENABLED'],
+  dependencies: [sqlite_vec_cpp_dep],
+  cpp_args: test_cpp_args,
 )
 test('vec0 Overflow & Validation', test_overflow, timeout: 120)
 
 test_invariants = executable(
   'test_invariants',
   'test_invariants.cpp',
-  include_directories: inc_dirs,
-  sources: [
-    'test_invariants.cpp',
-    '../src/sqlite_vec_c_api.cpp',
-  ],
-  dependencies: [sqlite3_dep],
-  cpp_args: test_cpp_args + ['-DSQLITE_VEC_CPP_ENABLED'],
+  dependencies: [sqlite_vec_cpp_dep],
+  cpp_args: test_cpp_args,
 )
 test('Invariants, SIMD Parity, SearchStats & Incremental vec0', test_invariants, timeout: 120)
+
+test_vec0_concurrency_and_rollback = executable(
+  'test_vec0_concurrency_and_rollback',
+  'test_vec0_concurrency_and_rollback.cpp',
+  dependencies: [sqlite_vec_cpp_dep, sqlite3_dep, threads_dep],
+  cpp_args: test_cpp_args,
+)
+test('vec0 Concurrency & Rollback', test_vec0_concurrency_and_rollback, timeout: hnsw_timeout)

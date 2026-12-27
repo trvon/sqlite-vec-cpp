@@ -3,6 +3,8 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <new>
 #include <numeric>
 #include "context.hpp"
 #include "functions.hpp"
@@ -303,6 +305,11 @@ inline void vec_clamp_impl(sqlite3_context* ctx, int argc, sqlite3_value** argv)
     double max_d =
         max_val.is_float() ? max_val.as_double() : static_cast<double>(max_val.as_int64());
 
+    if (std::isnan(min_d) || std::isnan(max_d) || min_d > max_d) {
+        context.result_error("vec_clamp requires non-NaN bounds with min <= max");
+        return;
+    }
+
     int subtype = vec_val.subtype();
     VectorElementType elem_type = get_element_type_from_subtype(subtype);
 
@@ -316,7 +323,7 @@ inline void vec_clamp_impl(sqlite3_context* ctx, int argc, sqlite3_value** argv)
 
         std::vector<float> result(vec->size());
         std::transform(vec->begin(), vec->end(), result.begin(), [min_d, max_d](float x) {
-            return std::clamp(static_cast<double>(x), min_d, max_d);
+            return static_cast<float>(std::clamp(static_cast<double>(x), min_d, max_d));
         });
 
         context.result_blob_with_subtype(as_uint8_bytes(std::span<const float>(result)),
@@ -326,38 +333,102 @@ inline void vec_clamp_impl(sqlite3_context* ctx, int argc, sqlite3_value** argv)
     }
 }
 
-// C-style wrappers for SQLite registration
+// C-style wrappers for SQLite registration (never unwind C++ exceptions across C frames)
 extern "C" {
 inline void vec_dot(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_dot_impl(ctx, argc, argv);
+    try {
+        vec_dot_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_dot: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_magnitude(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_magnitude_impl(ctx, argc, argv);
+    try {
+        vec_magnitude_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_magnitude: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_scale(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_scale_impl(ctx, argc, argv);
+    try {
+        vec_scale_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_scale: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_mean(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_mean_impl(ctx, argc, argv);
+    try {
+        vec_mean_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_mean: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_std(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_std_impl(ctx, argc, argv);
+    try {
+        vec_std_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_std: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_min(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_min_impl(ctx, argc, argv);
+    try {
+        vec_min_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_min: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_max(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_max_impl(ctx, argc, argv);
+    try {
+        vec_max_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_max: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_clamp(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_clamp_impl(ctx, argc, argv);
+    try {
+        vec_clamp_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_clamp: unknown C++ exception", -1);
+    }
 }
 }
 

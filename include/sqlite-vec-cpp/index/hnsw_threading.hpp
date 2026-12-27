@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -36,75 +37,118 @@ public:
     void unlock() { flag_.clear(std::memory_order_release); }
 };
 
+#if defined(__clang__)
+#define SQLITE_VEC_CAPABILITY(x) __attribute__((capability(x)))
+#define SQLITE_VEC_ACQUIRE(...) __attribute__((acquire_capability(__VA_ARGS__)))
+#define SQLITE_VEC_RELEASE(...) __attribute__((release_capability(__VA_ARGS__)))
+#define SQLITE_VEC_ACQUIRE_SHARED(...) __attribute__((acquire_shared_capability(__VA_ARGS__)))
+#define SQLITE_VEC_RELEASE_SHARED(...) __attribute__((release_shared_capability(__VA_ARGS__)))
+#define SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS __attribute__((no_thread_safety_analysis))
+#else
+#define SQLITE_VEC_CAPABILITY(x)
+#define SQLITE_VEC_ACQUIRE(...)
+#define SQLITE_VEC_RELEASE(...)
+#define SQLITE_VEC_ACQUIRE_SHARED(...)
+#define SQLITE_VEC_RELEASE_SHARED(...)
+#define SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS
+#endif
+
 /// Shared mutex with writer priority.
 /// glibc's pthread rwlock prefers readers by default, so sustained shared-lock
 /// traffic (e.g. search threads in a tight loop) starves unique-lock waiters
 /// (insert/remove) indefinitely on Linux. New readers back off while a writer
 /// is waiting, bounding writer wait to the in-flight reader critical sections.
 /// Satisfies the SharedMutex named requirements (drop-in for std::shared_mutex).
-class WriterPrioritySharedMutex {
+class SQLITE_VEC_CAPABILITY("mutex") WriterPrioritySharedMutex {
     std::shared_mutex mutex_;
     std::atomic<uint32_t> writers_waiting_{0};
 
 public:
-    void lock() {
+    void lock() SQLITE_VEC_ACQUIRE() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
         writers_waiting_.fetch_add(1, std::memory_order_acquire);
         mutex_.lock();
         writers_waiting_.fetch_sub(1, std::memory_order_release);
     }
 
-    bool try_lock() { return mutex_.try_lock(); }
+    bool try_lock() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS { return mutex_.try_lock(); }
 
-    void unlock() { mutex_.unlock(); }
+    void unlock() SQLITE_VEC_RELEASE() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS { mutex_.unlock(); }
 
-    void lock_shared() {
+    void lock_shared() SQLITE_VEC_ACQUIRE_SHARED() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
         while (writers_waiting_.load(std::memory_order_acquire) != 0) {
             std::this_thread::yield();
         }
         mutex_.lock_shared();
     }
 
-    bool try_lock_shared() { return mutex_.try_lock_shared(); }
+    bool try_lock_shared() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS { return mutex_.try_lock_shared(); }
 
-    void unlock_shared() { mutex_.unlock_shared(); }
+    void unlock_shared() SQLITE_VEC_RELEASE_SHARED() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
+        mutex_.unlock_shared();
+    }
 };
 
 /// Thread-local random number generator for parallel operations
-/// Avoids contention on shared RNG during parallel layer assignment
+/// Avoids contention on shared RNG during parallel layer assignment.
+/// Uses a bounded per-thread cache keyed by (instance_token, seed) so multiple
+/// indexes with different seeds on the same thread never silently reuse another
+/// index's RNG state.
 class ThreadLocalRNG {
-    static std::mt19937& rngStorage() {
+    static constexpr size_t kCacheSlots = 8;
+
+    struct Slot {
+        uint64_t token = 0;
+        uint32_t seed = 0;
+        bool valid = false;
+        std::mt19937 rng{};
+    };
+
+    struct Cache {
+        std::array<Slot, kCacheSlots> slots{};
+        size_t next_evict = 0;
+    };
+
+    static Cache& cacheStorage() {
         // Function-local TLS avoids duplicate TLS init symbols on MinGW multi-TU builds.
-        static thread_local std::mt19937 rng{};
-        return rng;
+        static thread_local Cache cache{};
+        return cache;
     }
 
-    static bool& seededStorage() {
-        static thread_local bool seeded = false;
-        return seeded;
+    static uint64_t nextToken() noexcept {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
     }
 
     std::uniform_real_distribution<float> dist_{0.0f, 1.0f};
     uint32_t seed_{42};
+    uint64_t token_{nextToken()};
 
-    void ensureSeeded() {
-        auto& seeded = seededStorage();
-        if (!seeded) {
-            rngStorage().seed(seed_);
-            seeded = true;
+    std::mt19937& getRng() {
+        auto& cache = cacheStorage();
+        for (auto& slot : cache.slots) {
+            if (slot.valid && slot.token == token_ && slot.seed == seed_) {
+                return slot.rng;
+            }
         }
+        auto& slot = cache.slots[cache.next_evict];
+        cache.next_evict = (cache.next_evict + 1) % kCacheSlots;
+        slot.token = token_;
+        slot.seed = seed_;
+        slot.valid = true;
+        slot.rng.seed(seed_);
+        return slot.rng;
     }
 
 public:
-    explicit ThreadLocalRNG(uint32_t seed = 42) : seed_(seed) {}
+    explicit ThreadLocalRNG(uint32_t seed = 42) : seed_(seed), token_(nextToken()) {}
 
     void reseed(uint32_t seed) {
         seed_ = seed;
-        seededStorage() = false;
+        token_ = nextToken();
     }
 
     [[nodiscard]] float random() {
-        ensureSeeded();
-        float r = dist_(rngStorage());
+        float r = dist_(getRng());
         if (r == 0.0f)
             r = 1e-9f;
         return r;
@@ -115,9 +159,8 @@ public:
     }
 
     [[nodiscard]] uint32_t random_uint(uint32_t max) {
-        ensureSeeded();
         std::uniform_int_distribution<uint32_t> dist(0, max - 1);
-        return dist(rngStorage());
+        return dist(getRng());
     }
 };
 

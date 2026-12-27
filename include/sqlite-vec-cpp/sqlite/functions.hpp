@@ -2,6 +2,8 @@
 
 #include <sqlite3.h>
 #include <cstdint>
+#include <exception>
+#include <new>
 #include <span>
 #include "../distances/cosine.hpp"
 #include "../distances/hamming.hpp"
@@ -333,22 +335,54 @@ inline void vec_distance_hamming_impl(sqlite3_context* ctx, int argc, sqlite3_va
     }
 }
 
-// C-style wrappers for SQLite registration
+// C-style wrappers for SQLite registration (never unwind C++ exceptions across C frames)
 extern "C" {
 inline void vec_distance_l2(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_distance_l2_impl(ctx, argc, argv);
+    try {
+        vec_distance_l2_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_distance_l2: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_distance_l1(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_distance_l1_impl(ctx, argc, argv);
+    try {
+        vec_distance_l1_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_distance_l1: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_distance_cosine(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_distance_cosine_impl(ctx, argc, argv);
+    try {
+        vec_distance_cosine_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_distance_cosine: unknown C++ exception", -1);
+    }
 }
 
 inline void vec_distance_hamming(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    vec_distance_hamming_impl(ctx, argc, argv);
+    try {
+        vec_distance_hamming_impl(ctx, argc, argv);
+    } catch (const std::bad_alloc&) {
+        sqlite3_result_error_nomem(ctx);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, e.what(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "vec_distance_hamming: unknown C++ exception", -1);
+    }
 }
 }
 
