@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <random>
 #include <shared_mutex>
@@ -1707,6 +1708,23 @@ private:
         }
     }
 
+    [[nodiscard]] bool has_live_preferred_entry_locked(
+        std::span<const size_t> preferred_entries,
+        size_t max_dense_id = std::numeric_limits<size_t>::max()) const {
+        const bool check_deleted = !deleted_ids_.empty();
+        for (const size_t id : preferred_entries) {
+            const auto* node = try_get_node(id);
+            if (!node || node->dense_id >= dense_nodes_.size() || node->dense_id >= max_dense_id) {
+                continue;
+            }
+            if (check_deleted && is_deleted_unlocked(id)) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
     template <bool ReadMostly>
     std::vector<std::pair<size_t, float>> search_with_filter_impl(
         std::span<const float> query, size_t k, size_t ef_search, const FilterFn& filter,
@@ -1741,7 +1759,7 @@ private:
 
         size_t current = entry_point_id_.load(std::memory_order_acquire);
         std::span<const size_t> additional_entries;
-        if (!preferred_entries.empty()) {
+        if (!preferred_entries.empty() && has_live_preferred_entry_locked(preferred_entries)) {
             current = preferred_entries.front();
             additional_entries = preferred_entries.subspan(1);
         } else {
@@ -2670,7 +2688,9 @@ private:
                                  size_t rerank_factor, ApproxDistFn&& approx_dist,
                                  ApproxDistBatch4Fn&& approx_dist_batch4, PrefetchFn&& prefetch_fn,
                                  const FilterFn& filter = nullptr, SearchStats* stats = nullptr,
-                                 std::span<const size_t> preferred_entries = {}) const {
+                                 std::span<const size_t> preferred_entries = {},
+                                 std::optional<uint64_t> expected_generation = std::nullopt,
+                                 size_t quant_count = std::numeric_limits<size_t>::max()) const {
         if (stats) {
             *stats = {};
         }
@@ -2700,10 +2720,39 @@ private:
 
         const FilterFn* filter_ptr = filter ? &filter : nullptr;
 
+        // Re-validate quantized store freshness and bounds AFTER acquiring nodes_mutex_
+        // to close the TOCTOU window against concurrent insert()/remove().
+        const bool quant_stale =
+            (expected_generation.has_value() &&
+             mutation_generation_.load(std::memory_order_acquire) != *expected_generation) ||
+            dense_nodes_.size() > quant_count;
+        if (quant_stale) {
+            const size_t exact_ef = std::max(ef_search, k);
+            size_t current = entry_point_id_.load(std::memory_order_acquire);
+            std::span<const size_t> additional_entries;
+            if (!preferred_entries.empty() && has_live_preferred_entry_locked(preferred_entries)) {
+                current = preferred_entries.front();
+                additional_entries = preferred_entries.subspan(1);
+            } else {
+                for (size_t lc = entry_point_layer_.load(std::memory_order_acquire); lc > 0; --lc) {
+                    current = greedy_search_layer_shared<false>(effective_query, current, lc,
+                                                                filter_ptr, stats);
+                }
+            }
+            auto candidates = beam_search_layer_shared<false>(
+                effective_query, current, exact_ef, 0, filter_ptr, additional_entries, stats, k);
+            if (candidates.size() > k) {
+                candidates.resize(k);
+            }
+            convert_result_distances(candidates);
+            return candidates;
+        }
+
         // Stage 1: Greedy descent through upper layers (cheap, use FP32)
         size_t current = entry_point_id_.load(std::memory_order_acquire);
         std::span<const size_t> additional_entries;
-        if (!preferred_entries.empty()) {
+        if (!preferred_entries.empty() &&
+            has_live_preferred_entry_locked(preferred_entries, quant_count)) {
             current = preferred_entries.front();
             additional_entries = preferred_entries.subspan(1);
         } else {
@@ -2716,7 +2765,7 @@ private:
         // Stage 2: Beam search at layer 0 using quantized distances (returns (dense_id, approx_d))
         auto approx_candidates = beam_search_layer_quantized(
             effective_query, current, expanded_ef, 0, filter_ptr, approx_dist, approx_dist_batch4,
-            prefetch_fn, additional_entries, stats, k);
+            prefetch_fn, additional_entries, stats, k, quant_count);
 
         // Stage 3: Rerank with exact FP32 distances via direct dense_nodes_ index
         std::vector<std::pair<size_t, float>> reranked;
@@ -2756,7 +2805,9 @@ private:
                             size_t rerank_factor, ApproxDistFn&& approx_dist,
                             PrefetchFn&& prefetch_fn, const FilterFn& filter = nullptr,
                             SearchStats* stats = nullptr,
-                            std::span<const size_t> preferred_entries = {}) const {
+                            std::span<const size_t> preferred_entries = {},
+                            std::optional<uint64_t> expected_generation = std::nullopt,
+                            size_t quant_count = std::numeric_limits<size_t>::max()) const {
         if constexpr (requires(float out[4]) {
                           approx_dist.batch4(size_t{0}, size_t{0}, size_t{0}, size_t{0}, out);
                       }) {
@@ -2767,12 +2818,14 @@ private:
             return search_quantized_rerank_impl(query, k, ef_search, rerank_factor,
                                                 std::forward<ApproxDistFn>(approx_dist), batch4_fn,
                                                 std::forward<PrefetchFn>(prefetch_fn), filter,
-                                                stats, preferred_entries);
+                                                stats, preferred_entries, expected_generation,
+                                                quant_count);
         } else {
             return search_quantized_rerank_impl(query, k, ef_search, rerank_factor,
                                                 std::forward<ApproxDistFn>(approx_dist), nullptr,
                                                 std::forward<PrefetchFn>(prefetch_fn), filter,
-                                                stats, preferred_entries);
+                                                stats, preferred_entries, expected_generation,
+                                                quant_count);
         }
     }
 
@@ -2785,11 +2838,14 @@ private:
                             size_t rerank_factor, ApproxDistFn&& approx_dist,
                             ApproxDistBatch4Fn&& approx_dist_batch4, PrefetchFn&& prefetch_fn,
                             const FilterFn& filter = nullptr, SearchStats* stats = nullptr,
-                            std::span<const size_t> preferred_entries = {}) const {
+                            std::span<const size_t> preferred_entries = {},
+                            std::optional<uint64_t> expected_generation = std::nullopt,
+                            size_t quant_count = std::numeric_limits<size_t>::max()) const {
         return search_quantized_rerank_impl(
             query, k, ef_search, rerank_factor, std::forward<ApproxDistFn>(approx_dist),
             std::forward<ApproxDistBatch4Fn>(approx_dist_batch4),
-            std::forward<PrefetchFn>(prefetch_fn), filter, stats, preferred_entries);
+            std::forward<PrefetchFn>(prefetch_fn), filter, stats, preferred_entries,
+            expected_generation, quant_count);
     }
 
     /// Two-stage search directly over a quantized store supporting `distance_batch4`.
@@ -2800,7 +2856,8 @@ private:
                                   size_t rerank_factor, const QuantStoreT& quant_store,
                                   const PreparedQueryT& pq, const FilterFn& filter = nullptr,
                                   SearchStats* stats = nullptr,
-                                  std::span<const size_t> preferred_entries = {}) const {
+                                  std::span<const size_t> preferred_entries = {},
+                                  std::optional<uint64_t> expected_generation = std::nullopt) const {
         auto approx_dist = [&quant_store, &pq](std::span<const float> /*q*/,
                                                size_t dense_id) -> float {
             return quant_store.l2_distance_squared(pq, dense_id);
@@ -2816,11 +2873,13 @@ private:
             };
             return search_quantized_rerank_impl(query, k, ef_search, rerank_factor, approx_dist,
                                                 approx_batch4, prefetch_fn, filter, stats,
-                                                preferred_entries);
+                                                preferred_entries, expected_generation,
+                                                quant_store.count);
         } else {
             return search_quantized_rerank_impl(query, k, ef_search, rerank_factor, approx_dist,
                                                 nullptr, prefetch_fn, filter, stats,
-                                                preferred_entries);
+                                                preferred_entries, expected_generation,
+                                                quant_store.count);
         }
     }
 
@@ -2839,10 +2898,12 @@ private:
                                 size_t layer, const FilterFn* filter, ApproxDistFn&& approx_dist,
                                 ApproxDistBatch4Fn&& approx_dist_batch4, PrefetchFn&& prefetch_fn,
                                 std::span<const size_t> additional_entry_points = {},
-                                SearchStats* stats = nullptr, size_t min_results = 0) const {
+                                SearchStats* stats = nullptr, size_t min_results = 0,
+                                size_t quant_count = std::numeric_limits<size_t>::max()) const {
         if (min_results == 0) {
             min_results = ef;
         }
+        const size_t max_quant_dense = std::min(dense_nodes_.size(), quant_count);
         detail::ScopedBeamScratch scratch_guard(ef);
         auto& scratch = scratch_guard.get();
         auto& top_candidates = scratch.top_candidates;
@@ -2870,7 +2931,7 @@ private:
 
         const auto add_entry_point = [&](size_t id) {
             const auto* node = try_get_node(id);
-            if (!node || node->dense_id >= dense_nodes_.size() ||
+            if (!node || node->dense_id >= max_quant_dense ||
                 visited.is_visited(node->dense_id)) {
                 return;
             }
@@ -2973,7 +3034,7 @@ private:
 
             unvisited_dense.clear();
             for (size_t neighbor_dense : neighbors) {
-                if (neighbor_dense >= dense_nodes_.size() || visited.is_visited(neighbor_dense))
+                if (neighbor_dense >= max_quant_dense || visited.is_visited(neighbor_dense))
                     continue;
                 visited.visit(neighbor_dense);
                 if (unvisited_dense.size() < 4) {

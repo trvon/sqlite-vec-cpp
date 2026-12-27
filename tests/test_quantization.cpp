@@ -1383,6 +1383,272 @@ void test_quantized_search_reentrancy_and_preferred_entries() {
     std::cout << "  PASS: re-entrant filter and preferred_entries forwarding work" << std::endl;
 }
 
+void test_quantized_store_oob_bounds_check() {
+    std::cout << "Testing quantized store out-of-bounds distance returns +Inf..." << std::endl;
+
+    std::mt19937 rng(3001);
+    const size_t dim = 64;
+    const size_t n = 32;
+
+    HNSWIndex<float, L2Metric<float>> index;
+    std::vector<std::vector<float>> corpus;
+    corpus.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        corpus.push_back(generate_vector(dim, rng));
+        index.insert_single_threaded(i, std::span<const float>(corpus.back()));
+    }
+    auto snap = index.snapshot_for_quantization();
+    auto query = generate_vector(dim, rng);
+
+    // LVQ8Store
+    {
+        LVQ8Store store;
+        store.build(snap, true);
+        auto pq = store.prepare_query(std::span<const float>(query));
+        assert(std::isinf(store.distance(pq, store.count)));
+        assert(store.distance(pq, store.count) > 0.0f);
+        assert(std::isinf(store.distance(pq, store.count + 999)));
+
+        float out[4] = {};
+        store.distance_batch4(pq, 0, store.count, 1, store.count + 5, out);
+        assert(std::isfinite(out[0]));
+        assert(std::isinf(out[1]) && out[1] > 0.0f);
+        assert(std::isfinite(out[2]));
+        assert(std::isinf(out[3]) && out[3] > 0.0f);
+    }
+
+    // LVQ4Store
+    {
+        LVQ4Store store;
+        store.build(snap, true);
+        auto pq = store.prepare_query(std::span<const float>(query));
+        assert(std::isinf(store.distance(pq, store.count)));
+        assert(store.distance(pq, store.count) > 0.0f);
+        assert(std::isinf(store.distance(pq, store.count + 999)));
+
+        float out[4] = {};
+        store.distance_batch4(pq, 0, store.count, 1, store.count + 5, out);
+        assert(std::isfinite(out[0]));
+        assert(std::isinf(out[1]) && out[1] > 0.0f);
+        assert(std::isfinite(out[2]));
+        assert(std::isinf(out[3]) && out[3] > 0.0f);
+    }
+
+    // RaBitQStore
+    {
+        RaBitQStore store;
+        store.build(snap);
+        auto pq = store.prepare_query(std::span<const float>(query));
+        assert(std::isinf(store.distance(pq, store.count)));
+        assert(store.distance(pq, store.count) > 0.0f);
+        assert(std::isinf(store.distance(pq, store.count + 999)));
+
+        float out[4] = {};
+        store.distance_batch4(pq, 0, store.count, 1, store.count + 5, out);
+        assert(std::isfinite(out[0]));
+        assert(std::isinf(out[1]) && out[1] > 0.0f);
+        assert(std::isfinite(out[2]));
+        assert(std::isinf(out[3]) && out[3] > 0.0f);
+    }
+
+    std::cout << "  PASS: LVQ8, LVQ4, and RaBitQ stores return +Inf on OOB ids" << std::endl;
+}
+
+void test_quantized_concurrent_insert_toctou_safety() {
+    std::cout << "Testing quantized search concurrent insert() TOCTOU safety..." << std::endl;
+
+    std::mt19937 rng(3002);
+    const size_t dim = 64;
+    const size_t initial_n = 150;
+    const size_t extra_n = 150;
+
+    std::vector<std::vector<float>> extra_vecs;
+    extra_vecs.reserve(extra_n);
+    for (size_t i = 0; i < extra_n; ++i) {
+        extra_vecs.push_back(generate_vector(dim, rng));
+    }
+
+    for (auto qtype : {QuantizationType::LVQ8, QuantizationType::LVQ4, QuantizationType::RaBitQ}) {
+        HNSWIndex<float, L2Metric<float>> index;
+        for (size_t i = 0; i < initial_n; ++i) {
+            auto v = generate_vector(dim, rng);
+            index.insert_single_threaded(i, std::span<const float>(v));
+        }
+
+        HNSWQuantizedSearch<float, L2Metric<float>>::Config qcfg;
+        qcfg.quantization = qtype;
+        qcfg.rerank_factor = 2;
+        HNSWQuantizedSearch<float, L2Metric<float>> qsearch(index, qcfg);
+        qsearch.build_quantization();
+
+        std::atomic<bool> stop{false};
+        std::atomic<size_t> searches_done{0};
+
+        std::thread reader([&]() {
+            std::mt19937 qrng(999);
+            while (!stop.load(std::memory_order_acquire)) {
+                auto q = generate_vector(dim, qrng);
+                auto res = qsearch.search(std::span<const float>(q), 10, 40);
+                assert(!res.empty() && res.size() <= 10);
+                for (const auto& [id, d] : res) {
+                    assert(id < initial_n + extra_n);
+                    assert(std::isfinite(d));
+                    assert(d >= 0.0f);
+                }
+                searches_done.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        for (size_t i = 0; i < extra_n; ++i) {
+            index.insert(initial_n + i, std::span<const float>(extra_vecs[i]));
+        }
+
+        stop.store(true, std::memory_order_release);
+        reader.join();
+        assert(searches_done.load() > 0);
+        assert(qsearch.is_stale());
+
+        auto final_q = generate_vector(dim, rng);
+        auto final_res = qsearch.search(std::span<const float>(final_q), 10, 40);
+        assert(final_res.size() == 10);
+        for (const auto& [id, d] : final_res) {
+            assert(id < initial_n + extra_n);
+            assert(std::isfinite(d));
+        }
+    }
+
+    std::cout << "  PASS: concurrent insert() + quantized search completed without OOB" << std::endl;
+}
+
+void test_quantized_normalized_vectors_unnormalized_query() {
+    std::cout << "Testing quantized search with normalize_vectors=true and unnormalized queries..."
+              << std::endl;
+
+    std::mt19937 rng(3003);
+    const size_t dim = 64;
+    const size_t corpus_size = 400;
+    const size_t num_queries = 25;
+    const size_t k = 10;
+
+    HNSWIndex<float, L2Metric<float>>::Config cfg;
+    cfg.normalize_vectors = true;
+    cfg.M = 16;
+    cfg.M_max = 32;
+    cfg.M_max_0 = 64;
+    cfg.ef_construction = 200;
+
+    HNSWIndex<float, L2Metric<float>> index(cfg);
+    for (size_t i = 0; i < corpus_size; ++i) {
+        auto v = generate_vector(dim, rng);
+        index.insert_single_threaded(i, std::span<const float>(v));
+    }
+
+    std::vector<std::vector<float>> norm_queries;
+    std::vector<std::vector<float>> scaled_queries;
+    norm_queries.reserve(num_queries);
+    scaled_queries.reserve(num_queries);
+    for (size_t q = 0; q < num_queries; ++q) {
+        auto v = generate_vector(dim, rng);
+        float norm_sq = 0.0f;
+        for (float x : v)
+            norm_sq += x * x;
+        float inv_norm = 1.0f / std::sqrt(norm_sq);
+        std::vector<float> nq(dim);
+        std::vector<float> sq(dim);
+        for (size_t d = 0; d < dim; ++d) {
+            nq[d] = v[d] * inv_norm;
+            sq[d] = nq[d] * 100.0f;
+        }
+        norm_queries.push_back(std::move(nq));
+        scaled_queries.push_back(std::move(sq));
+    }
+
+    for (auto qtype : {QuantizationType::LVQ8, QuantizationType::RaBitQ}) {
+        HNSWQuantizedSearch<float, L2Metric<float>>::Config qcfg;
+        qcfg.quantization = qtype;
+        qcfg.rerank_factor = 3;
+        HNSWQuantizedSearch<float, L2Metric<float>> qsearch(index, qcfg);
+        qsearch.build_quantization();
+
+        float recall_norm_sum = 0.0f;
+        float recall_scaled_sum = 0.0f;
+        for (size_t q = 0; q < num_queries; ++q) {
+            auto exact = index.search(std::span<const float>(norm_queries[q]), k, 120);
+            auto res_norm = qsearch.search(std::span<const float>(norm_queries[q]), k, 80);
+            auto res_scaled = qsearch.search(std::span<const float>(scaled_queries[q]), k, 80);
+            assert(res_norm.size() == k);
+            assert(res_scaled.size() == k);
+            recall_norm_sum += compute_recall(res_norm, exact, k);
+            recall_scaled_sum += compute_recall(res_scaled, exact, k);
+        }
+        float avg_norm = recall_norm_sum / static_cast<float>(num_queries);
+        float avg_scaled = recall_scaled_sum / static_cast<float>(num_queries);
+        std::cout << "  qtype=" << static_cast<int>(qtype) << " recall_norm=" << avg_norm
+                  << " recall_scaled=" << avg_scaled << std::endl;
+        assert(avg_norm >= 0.85f);
+        assert(std::abs(avg_norm - avg_scaled) < 0.05f);
+    }
+
+    std::cout << "  PASS: unnormalized queries match normalized recall with normalize_vectors=true"
+              << std::endl;
+}
+
+void test_quantized_absent_and_deleted_preferred_entries_fallback() {
+    std::cout << "Testing quantized search fallback when preferred_entries are absent/deleted..."
+              << std::endl;
+
+    std::mt19937 rng(3004);
+    const size_t dim = 64;
+    const size_t corpus_size = 120;
+    const size_t k = 10;
+
+    HNSWIndex<float, L2Metric<float>> index;
+    std::vector<std::vector<float>> corpus;
+    corpus.reserve(corpus_size);
+    for (size_t i = 0; i < corpus_size; ++i) {
+        corpus.push_back(generate_vector(dim, rng));
+        index.insert_single_threaded(i, std::span<const float>(corpus.back()));
+    }
+
+    // Soft-delete two nodes before building quantization
+    index.remove(10);
+    index.remove(12);
+
+    auto even_filter = [](size_t id) { return (id % 2) == 0; };
+    std::vector<size_t> missing_entries = {999999, 888888};
+    std::vector<size_t> deleted_entries = {10, 12};
+
+    for (auto qtype : {QuantizationType::LVQ8, QuantizationType::RaBitQ}) {
+        HNSWQuantizedSearch<float, L2Metric<float>>::Config qcfg;
+        qcfg.quantization = qtype;
+        qcfg.rerank_factor = 2;
+        HNSWQuantizedSearch<float, L2Metric<float>> qsearch(index, qcfg);
+        qsearch.build_quantization();
+
+        auto q = generate_vector(dim, rng);
+        auto res_missing = qsearch.search_with_filter(std::span<const float>(q), k, 60, even_filter,
+                                                      missing_entries);
+        assert(res_missing.size() == k);
+        for (const auto& [id, d] : res_missing) {
+            assert((id % 2) == 0);
+            assert(id != 10 && id != 12);
+            assert(std::isfinite(d));
+        }
+
+        auto res_deleted = qsearch.search_with_filter(std::span<const float>(q), k, 60, even_filter,
+                                                      deleted_entries);
+        assert(res_deleted.size() == k);
+        for (const auto& [id, d] : res_deleted) {
+            assert((id % 2) == 0);
+            assert(id != 10 && id != 12);
+            assert(std::isfinite(d));
+        }
+    }
+
+    std::cout << "  PASS: absent/deleted preferred_entries fall back to entry_point_id_"
+              << std::endl;
+}
+
 // ========== Main ==========
 
 int main() {
@@ -1430,6 +1696,10 @@ int main() {
     test_lvq8_numerical_stress();
     test_fwht_non_power_of_two_noop();
     test_quantized_search_reentrancy_and_preferred_entries();
+    test_quantized_store_oob_bounds_check();
+    test_quantized_concurrent_insert_toctou_safety();
+    test_quantized_normalized_vectors_unnormalized_query();
+    test_quantized_absent_and_deleted_preferred_entries_fallback();
     std::cout << std::endl;
 
     std::cout << "=== All quantization tests passed ===" << std::endl;

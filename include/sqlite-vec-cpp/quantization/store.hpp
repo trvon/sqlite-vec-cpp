@@ -311,8 +311,9 @@ struct LVQ8Store {
 
     /// Estimate squared L2 distance using precomputed PreparedQuery via INT8×INT8 SDOT
     [[nodiscard]] float distance(const PreparedQuery& pq, size_t dense_id) const noexcept {
-        assert(dense_id < count);
-        assert(pq.q_codes.size() == dim);
+        if (dense_id >= count || pq.q_codes.size() != dim) {
+            return std::numeric_limits<float>::infinity();
+        }
 
         const int8_t* code_ptr = codes.data() + dense_id * dim;
         const int64_t dot = sqlite_vec_cpp::simd::dot_i8(pq.q_codes.data(), code_ptr, dim);
@@ -323,8 +324,17 @@ struct LVQ8Store {
     /// Batch-4 squared L2 distance estimation using SIMD dot4_i8 (matches distance() bit-for-bit)
     void distance_batch4(const PreparedQuery& pq, size_t id0, size_t id1, size_t id2, size_t id3,
                          float out[4]) const noexcept {
-        assert(id0 < count && id1 < count && id2 < count && id3 < count);
-        assert(pq.q_codes.size() == dim);
+        if (pq.q_codes.size() != dim) {
+            out[0] = out[1] = out[2] = out[3] = std::numeric_limits<float>::infinity();
+            return;
+        }
+        if (id0 >= count || id1 >= count || id2 >= count || id3 >= count) {
+            out[0] = distance(pq, id0);
+            out[1] = distance(pq, id1);
+            out[2] = distance(pq, id2);
+            out[3] = distance(pq, id3);
+            return;
+        }
 
         const int8_t* base = codes.data();
         const int8_t* p0 = base + id0 * dim;
@@ -557,8 +567,6 @@ struct LVQ4Store {
     /// Batch-4 squared L2 distance estimation (matches distance() bit-for-bit)
     void distance_batch4(const PreparedQuery& pq, size_t id0, size_t id1, size_t id2, size_t id3,
                          float out[4]) const {
-        assert(id0 < count && id1 < count && id2 < count && id3 < count);
-        assert(pq.query.size() == dim);
         out[0] = l2_distance_squared(pq, id0);
         out[1] = l2_distance_squared(pq, id1);
         out[2] = l2_distance_squared(pq, id2);
@@ -567,8 +575,9 @@ struct LVQ4Store {
 
     /// Estimate squared L2 distance using precomputed QueryState (fastest path)
     [[nodiscard]] float l2_distance_squared(const QueryState& qs, size_t dense_id) const {
-        assert(dense_id < count);
-        assert(qs.query.size() == dim);
+        if (dense_id >= count || qs.query.size() != dim) {
+            return std::numeric_limits<float>::infinity();
+        }
 
         const float scale = scales[dense_id];
         const float offset = offsets[dense_id];
@@ -578,8 +587,9 @@ struct LVQ4Store {
 
     /// Estimate squared L2 distance between float query and quantized vector at dense_id
     [[nodiscard]] float l2_distance_squared(std::span<const float> query, size_t dense_id) const {
-        assert(dense_id < count);
-        assert(query.size() == dim);
+        if (dense_id >= count || query.size() != dim) {
+            return std::numeric_limits<float>::infinity();
+        }
 
         const float scale = scales[dense_id];
         const float offset = offsets[dense_id];
@@ -1078,7 +1088,17 @@ struct RaBitQStore {
     /// (matches distance() bit-for-bit across all 4 lanes).
     void distance_batch4(const PreparedQuery& pq, size_t id0, size_t id1, size_t id2, size_t id3,
                          float out[4]) const {
-        assert(id0 < count && id1 < count && id2 < count && id3 < count);
+        if (!rotation_) {
+            out[0] = out[1] = out[2] = out[3] = std::numeric_limits<float>::infinity();
+            return;
+        }
+        if (id0 >= count || id1 >= count || id2 >= count || id3 >= count) {
+            out[0] = distance(pq, id0);
+            out[1] = distance(pq, id1);
+            out[2] = distance(pq, id2);
+            out[3] = distance(pq, id3);
+            return;
+        }
 
         const size_t ids[4] = {id0, id1, id2, id3};
         const float qd = pq.dist_to_centroid;
@@ -1123,7 +1143,9 @@ struct RaBitQStore {
 
     /// Estimate squared L2 distance using precomputed query state
     [[nodiscard]] float l2_distance_squared(const QueryState& qs, size_t dense_id) const {
-        assert(dense_id < count);
+        if (dense_id >= count || !rotation_) {
+            return std::numeric_limits<float>::infinity();
+        }
 
         const float qd = qs.dist_to_centroid;
         const float cd = dist_to_centroid[dense_id];

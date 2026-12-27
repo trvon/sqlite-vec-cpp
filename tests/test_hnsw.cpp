@@ -2071,6 +2071,50 @@ void test_same_index_reentrancy_with_pending_writer() {
               << std::endl;
 }
 
+void test_absent_and_deleted_preferred_entries_fallback() {
+    std::cout << "Testing search_read_mostly_with_filter_from_entries absent/deleted fallback..."
+              << std::endl;
+
+    std::mt19937 rng(4001);
+    const size_t dim = 32;
+    const size_t corpus_size = 120;
+    const size_t k = 10;
+
+    HNSWIndex<float, L2Metric<float>> index;
+    for (size_t i = 0; i < corpus_size; ++i) {
+        auto v = generate_vector(dim, rng);
+        index.insert_single_threaded(i, std::span<const float>(v));
+    }
+
+    index.remove(4);
+    index.remove(6);
+
+    auto even_filter = [](size_t id) { return (id % 2) == 0; };
+    auto q = generate_vector(dim, rng);
+
+    std::vector<size_t> missing_entries = {999999, 888888};
+    auto res_missing = index.search_read_mostly_with_filter_from_entries(
+        std::span<const float>(q), k, 60, even_filter, missing_entries);
+    assert(res_missing.size() == k);
+    for (const auto& [id, d] : res_missing) {
+        assert((id % 2) == 0);
+        assert(id != 4 && id != 6);
+        assert(std::isfinite(d));
+    }
+
+    std::vector<size_t> deleted_entries = {4, 6};
+    auto res_deleted = index.search_read_mostly_with_filter_from_entries(
+        std::span<const float>(q), k, 60, even_filter, deleted_entries);
+    assert(res_deleted.size() == k);
+    for (const auto& [id, d] : res_deleted) {
+        assert((id % 2) == 0);
+        assert(id != 4 && id != 6);
+        assert(std::isfinite(d));
+    }
+
+    std::cout << "  ✓ Absent and soft-deleted preferred_entries fall back cleanly" << std::endl;
+}
+
 int main() {
     std::cout << "Running HNSW tests...\n" << std::endl;
 
@@ -2121,6 +2165,7 @@ int main() {
     test_batched_4x_hnsw_search_parity();
     test_nested_search_reentrancy();
     test_same_index_reentrancy_with_pending_writer();
+    test_absent_and_deleted_preferred_entries_fallback();
 
     std::cout << "\nAll HNSW tests passed!" << std::endl;
     return 0;

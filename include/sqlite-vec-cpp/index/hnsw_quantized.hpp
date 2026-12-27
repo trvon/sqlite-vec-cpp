@@ -202,13 +202,18 @@ public:
 
     /// Prepare a query for the active quantization store
     [[nodiscard]] PreparedQuery prepare_query(std::span<const float> query) const {
+        alignas(32) float norm_stack[2048];
+        std::vector<float> norm_heap;
+        const std::span<const float> effective_query =
+            maybe_normalize_query(query, norm_stack, norm_heap);
+
         switch (config_.quantization) {
             case QuantizationType::LVQ8:
-                return lvq8_store_.prepare_query(query);
+                return lvq8_store_.prepare_query(effective_query);
             case QuantizationType::LVQ4:
-                return lvq4_store_.prepare_query(query);
+                return lvq4_store_.prepare_query(effective_query);
             case QuantizationType::RaBitQ:
-                return rabitq_store_.prepare_query(query);
+                return rabitq_store_.prepare_query(effective_query);
             case QuantizationType::None:
                 return std::monostate{};
         }
@@ -343,6 +348,34 @@ private:
         }
     };
 
+    /// L2-normalize query into stack/heap buffer when base index stores normalized vectors.
+    [[nodiscard]] std::span<const float>
+    maybe_normalize_query(std::span<const float> query, float (&stack_buf)[2048],
+                          std::vector<float>& heap_buf) const {
+        if (!base_index_.config().normalize_vectors) {
+            return query;
+        }
+        float* dst = stack_buf;
+        if (query.size() > 2048) {
+            heap_buf.resize(query.size());
+            dst = heap_buf.data();
+        }
+        float norm_sq = 0.0f;
+        for (float v : query) {
+            norm_sq += v * v;
+        }
+        const float norm = std::sqrt(norm_sq);
+        if (norm > 1e-8f) {
+            const float inv_norm = 1.0f / norm;
+            for (size_t i = 0; i < query.size(); ++i) {
+                dst[i] = query[i] * inv_norm;
+            }
+        } else {
+            std::copy(query.begin(), query.end(), dst);
+        }
+        return std::span<const float>(dst, query.size());
+    }
+
     /// Search using an LVQ store (LVQ-8 or LVQ-4)
     /// Reuses thread_local PreparedQuery via ScopedQueryState to avoid per-query heap allocations
     /// while remaining safe under re-entrant filter callbacks.
@@ -351,14 +384,19 @@ private:
     search_with_store(const StoreT& store, std::span<const float> query, size_t k, size_t ef_search,
                       const FilterFn& filter, SearchStats* stats = nullptr,
                       std::span<const size_t> preferred_entries = {}) const {
+        alignas(32) float norm_stack[2048];
+        std::vector<float> norm_heap;
+        const std::span<const float> effective_query =
+            maybe_normalize_query(query, norm_stack, norm_heap);
+
         ScopedQueryState<typename StoreT::PreparedQuery> query_state;
-        store.prepare_query(query, query_state.get());
+        store.prepare_query(effective_query, query_state.get());
         StoreDistAdapter<StoreT> approx_dist{store, query_state.get()};
         auto prefetch_fn = [&store](size_t dense_id) { store.prefetch(dense_id); };
 
-        return base_index_.search_quantized_rerank(query, k, ef_search, config_.rerank_factor,
-                                                   approx_dist, prefetch_fn, filter, stats,
-                                                   preferred_entries);
+        return base_index_.search_quantized_rerank(
+            query, k, ef_search, config_.rerank_factor, approx_dist, prefetch_fn, filter, stats,
+            preferred_entries, quantization_generation_, store.count);
     }
 
     /// Search using RaBitQ (reuses thread_local PreparedQuery via ScopedQueryState;
@@ -367,14 +405,19 @@ private:
     search_rabitq(std::span<const float> query, size_t k, size_t ef_search, const FilterFn& filter,
                   SearchStats* stats = nullptr,
                   std::span<const size_t> preferred_entries = {}) const {
+        alignas(32) float norm_stack[2048];
+        std::vector<float> norm_heap;
+        const std::span<const float> effective_query =
+            maybe_normalize_query(query, norm_stack, norm_heap);
+
         ScopedQueryState<quantization::RaBitQStore::PreparedQuery> query_state;
-        rabitq_store_.prepare_query(query, query_state.get());
+        rabitq_store_.prepare_query(effective_query, query_state.get());
         StoreDistAdapter<quantization::RaBitQStore> approx_dist{rabitq_store_, query_state.get()};
         auto prefetch_fn = [this](size_t dense_id) { rabitq_store_.prefetch(dense_id); };
 
-        return base_index_.search_quantized_rerank(query, k, ef_search, config_.rerank_factor,
-                                                   approx_dist, prefetch_fn, filter, stats,
-                                                   preferred_entries);
+        return base_index_.search_quantized_rerank(
+            query, k, ef_search, config_.rerank_factor, approx_dist, prefetch_fn, filter, stats,
+            preferred_entries, quantization_generation_, rabitq_store_.count);
     }
 };
 
