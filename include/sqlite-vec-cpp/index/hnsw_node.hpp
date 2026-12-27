@@ -54,6 +54,17 @@ template <concepts::VectorElement T> struct HNSWNode {
         return *this;
     }
 
+    /// Thread-safe explicit clone (HNSWNode is non-copyable because of edge_mutex_)
+    [[nodiscard]] HNSWNode clone() const {
+        std::lock_guard<std::mutex> lock(edge_mutex_);
+        const size_t max_layer = edges.empty() ? 0 : edges.size() - 1;
+        HNSWNode copy(id, std::span<const T>(vector), max_layer, 0);
+        copy.dense_id = dense_id;
+        copy.edges = edges;
+        copy.dense_edges = dense_edges;
+        return copy;
+    }
+
     /// Get connections at specific layer (returns copy for thread safety)
     std::vector<size_t> neighbors(size_t layer) const {
         std::lock_guard<std::mutex> lock(edge_mutex_);

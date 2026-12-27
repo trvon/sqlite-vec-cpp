@@ -19,22 +19,56 @@ struct float16_t {
 
     static float16_t from_float(float f) noexcept {
         uint32_t x = std::bit_cast<uint32_t>(f);
-        uint32_t sign = (x >> 16) & 0x8000;
-        int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
-        uint32_t mantissa = x & 0x7FFFFF;
+        uint32_t sign = (x >> 16) & 0x8000u;
+        uint32_t raw_exp = (x >> 23) & 0xFFu;
+        uint32_t mantissa = x & 0x7FFFFFu;
 
+        // Preserve IEEE-754 NaN (as quiet NaN) and Infinity
+        if (raw_exp == 0xFFu) {
+            if (mantissa != 0) {
+                // Quiet NaN: exponent 0x1F, quiet bit 0x0200 set, preserve top payload bits
+                uint16_t payload = static_cast<uint16_t>((mantissa >> 13) & 0x01FFu);
+                return float16_t(static_cast<uint16_t>(sign | 0x7E00u | payload));
+            }
+            return float16_t(static_cast<uint16_t>(sign | 0x7C00u));
+        }
+
+        int32_t exp = static_cast<int32_t>(raw_exp) - 127 + 15;
         uint16_t result;
         if (exp <= 0) {
             if (exp < -10) {
                 result = static_cast<uint16_t>(sign);
             } else {
-                mantissa = (mantissa | 0x800000) >> (1 - exp);
-                result = static_cast<uint16_t>(sign | (mantissa >> 13));
+                // Subnormal with round-to-nearest-even
+                uint32_t sig = mantissa | 0x800000u;
+                uint32_t shift = static_cast<uint32_t>(14 - exp);
+                uint32_t mant10 = sig >> shift;
+                uint32_t half = 1u << (shift - 1u);
+                uint32_t rem = sig & ((1u << shift) - 1u);
+                if (rem > half || (rem == half && (mant10 & 1u) != 0u)) {
+                    ++mant10;
+                }
+                result = static_cast<uint16_t>(sign | mant10);
             }
         } else if (exp >= 31) {
-            result = static_cast<uint16_t>(sign | 0x7C00);
+            result = static_cast<uint16_t>(sign | 0x7C00u);
         } else {
-            result = static_cast<uint16_t>(sign | (exp << 10) | (mantissa >> 13));
+            // Normal number with round-to-nearest-even
+            uint32_t mant10 = mantissa >> 13;
+            uint32_t round_bit = mantissa & 0x1000u;
+            uint32_t sticky_bits = mantissa & 0x0FFFu;
+            if (round_bit != 0u && (sticky_bits != 0u || (mant10 & 1u) != 0u)) {
+                ++mant10;
+                if (mant10 == 0x0400u) {
+                    mant10 = 0;
+                    ++exp;
+                }
+            }
+            if (exp >= 31) {
+                result = static_cast<uint16_t>(sign | 0x7C00u);
+            } else {
+                result = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant10);
+            }
         }
         return float16_t(result);
     }

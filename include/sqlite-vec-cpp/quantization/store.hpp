@@ -66,15 +66,22 @@ struct LVQ8Store {
             return;
         }
         dim = snap.dim;
-        centroid_.assign(dim, 0.0f);
+        std::vector<double> acc(dim, 0.0);
+        std::vector<size_t> counts(dim, 0);
         for (const auto& e : snap.entries) {
             for (size_t i = 0; i < dim; ++i) {
-                centroid_[i] += e.vector[i];
+                if (std::isfinite(e.vector[i])) {
+                    acc[i] += static_cast<double>(e.vector[i]);
+                    ++counts[i];
+                }
             }
         }
-        const float inv_n = 1.0f / static_cast<float>(snap.entries.size());
+        centroid_.assign(dim, 0.0f);
         for (size_t i = 0; i < dim; ++i) {
-            centroid_[i] *= inv_n;
+            if (counts[i] > 0) {
+                const double mean = acc[i] / static_cast<double>(counts[i]);
+                centroid_[i] = std::isfinite(mean) ? static_cast<float>(mean) : 0.0f;
+            }
         }
     }
 
@@ -440,15 +447,22 @@ struct LVQ4Store {
         }
         dim = snap.dim;
         bytes_per_vec = (dim + 1) / 2;
-        centroid_.assign(dim, 0.0f);
+        std::vector<double> acc(dim, 0.0);
+        std::vector<size_t> counts(dim, 0);
         for (const auto& e : snap.entries) {
             for (size_t i = 0; i < dim; ++i) {
-                centroid_[i] += e.vector[i];
+                if (std::isfinite(e.vector[i])) {
+                    acc[i] += static_cast<double>(e.vector[i]);
+                    ++counts[i];
+                }
             }
         }
-        const float inv_n = 1.0f / static_cast<float>(snap.entries.size());
+        centroid_.assign(dim, 0.0f);
         for (size_t i = 0; i < dim; ++i) {
-            centroid_[i] *= inv_n;
+            if (counts[i] > 0) {
+                const double mean = acc[i] / static_cast<double>(counts[i]);
+                centroid_[i] = std::isfinite(mean) ? static_cast<float>(mean) : 0.0f;
+            }
         }
     }
 
@@ -819,7 +833,7 @@ struct RaBitQStore {
     /// Per-vector correction factor <x_bar, o_rot>
     std::vector<float> ip_quant;
     /// Precomputed popcount of each packed binary code
-    std::vector<uint16_t> code_popcount;
+    std::vector<uint32_t> code_popcount;
     /// Dataset centroid
     std::vector<float> centroid;
     /// Bytes per vector (padded_dim / 8)
@@ -843,14 +857,23 @@ struct RaBitQStore {
         for (const auto& e : snap.entries)
             max_dense_id = std::max(max_dense_id, e.dense_id);
 
-        centroid.assign(dim, 0.0f);
+        std::vector<double> acc(dim, 0.0);
+        std::vector<size_t> counts(dim, 0);
         for (const auto& e : snap.entries) {
-            for (size_t i = 0; i < dim; ++i)
-                centroid[i] += e.vector[i];
+            for (size_t i = 0; i < dim; ++i) {
+                if (std::isfinite(e.vector[i])) {
+                    acc[i] += static_cast<double>(e.vector[i]);
+                    ++counts[i];
+                }
+            }
         }
-        float inv_n = 1.0f / static_cast<float>(snap.entries.size());
-        for (size_t i = 0; i < dim; ++i)
-            centroid[i] *= inv_n;
+        centroid.assign(dim, 0.0f);
+        for (size_t i = 0; i < dim; ++i) {
+            if (counts[i] > 0) {
+                const double mean = acc[i] / static_cast<double>(counts[i]);
+                centroid[i] = std::isfinite(mean) ? static_cast<float>(mean) : 0.0f;
+            }
+        }
 
         count = max_dense_id + 1;
         bits.assign(count * bytes_per_vec, 0);
@@ -858,24 +881,37 @@ struct RaBitQStore {
         ip_quant.assign(count, 1.0f);
         code_popcount.assign(count, 0);
 
+        std::vector<double> residual_d(dim);
         std::vector<float> residual(dim);
         std::vector<float> rotated(padded);
         for (const auto& e : snap.entries) {
-            float dist_sq = 0.0f;
+            double dist_sq = 0.0;
+            bool has_non_finite = false;
             for (size_t i = 0; i < dim; ++i) {
-                residual[i] = e.vector[i] - centroid[i];
-                dist_sq += residual[i] * residual[i];
+                if (!std::isfinite(e.vector[i]) || !std::isfinite(centroid[i])) {
+                    has_non_finite = true;
+                    break;
+                }
+                const double r =
+                    static_cast<double>(e.vector[i]) - static_cast<double>(centroid[i]);
+                residual_d[i] = r;
+                dist_sq += r * r;
             }
-            const float dist = std::sqrt(dist_sq);
-            dist_to_centroid[e.dense_id] = dist;
-            if (dist <= kRaBitQEpsilon) {
+            if (has_non_finite || !std::isfinite(dist_sq)) {
                 dist_to_centroid[e.dense_id] = 0.0f;
                 continue;
             }
+            const double dist_d = std::sqrt(dist_sq);
+            if (!std::isfinite(dist_d) || dist_d <= static_cast<double>(kRaBitQEpsilon) ||
+                dist_d > static_cast<double>(std::numeric_limits<float>::max())) {
+                dist_to_centroid[e.dense_id] = 0.0f;
+                continue;
+            }
+            dist_to_centroid[e.dense_id] = static_cast<float>(dist_d);
 
-            const float inv_dist = 1.0f / dist;
+            const double inv_dist = 1.0 / dist_d;
             for (size_t i = 0; i < dim; ++i)
-                residual[i] *= inv_dist;
+                residual[i] = static_cast<float>(residual_d[i] * inv_dist);
 
             rotation_->apply(std::span<const float>(residual), std::span<float>(rotated));
 
@@ -883,15 +919,19 @@ struct RaBitQStore {
             float abs_sum = 0.0f;
             uint32_t pc = 0;
             for (size_t i = 0; i < padded; ++i) {
+                if (!std::isfinite(rotated[i])) {
+                    continue;
+                }
                 abs_sum += std::abs(rotated[i]);
                 if (rotated[i] >= 0.0f) {
                     code_ptr[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
                     ++pc;
                 }
             }
-            code_popcount[e.dense_id] = static_cast<uint16_t>(std::min<uint32_t>(pc, 65535u));
+            code_popcount[e.dense_id] = pc;
+            const float ip_q = abs_sum * rotation_->inv_sqrt_padded();
             ip_quant[e.dense_id] =
-                std::max(abs_sum * rotation_->inv_sqrt_padded(), kRaBitQEpsilon);
+                (std::isfinite(ip_q) && ip_q > kRaBitQEpsilon) ? ip_q : 1.0f;
         }
     }
 
@@ -914,39 +954,75 @@ struct RaBitQStore {
         state.plane_bytes = padded / 8;
         state.planes.assign(4 * state.plane_bytes, 0);
 
-        float dist_sq = 0.0f;
-        std::vector<float> residual(dim);
+        double dist_sq = 0.0;
+        bool has_non_finite = false;
+        std::vector<double> residual_d(dim);
         for (size_t i = 0; i < dim; ++i) {
-            residual[i] = query[i] - centroid[i];
-            dist_sq += residual[i] * residual[i];
+            if (!std::isfinite(query[i]) || !std::isfinite(centroid[i])) {
+                has_non_finite = true;
+                break;
+            }
+            const double r = static_cast<double>(query[i]) - static_cast<double>(centroid[i]);
+            residual_d[i] = r;
+            dist_sq += r * r;
         }
-        state.dist_to_centroid = std::sqrt(dist_sq);
-        if (state.dist_to_centroid <= kRaBitQEpsilon) {
+        if (has_non_finite || !std::isfinite(dist_sq)) {
             state.dist_to_centroid = 0.0f;
             return state;
         }
+        const double dist_d = std::sqrt(dist_sq);
+        if (!std::isfinite(dist_d) || dist_d <= static_cast<double>(kRaBitQEpsilon) ||
+            dist_d > static_cast<double>(std::numeric_limits<float>::max())) {
+            state.dist_to_centroid = 0.0f;
+            return state;
+        }
+        state.dist_to_centroid = static_cast<float>(dist_d);
 
-        const float inv_dist = 1.0f / state.dist_to_centroid;
+        const double inv_dist = 1.0 / dist_d;
+        std::vector<float> residual(dim);
         for (size_t i = 0; i < dim; ++i)
-            residual[i] *= inv_dist;
+            residual[i] = static_cast<float>(residual_d[i] * inv_dist);
 
         std::vector<float> rotated(padded);
         rotation_->apply(std::span<const float>(residual), std::span<float>(rotated));
 
-        float vl = rotated[0];
-        float vr = rotated[0];
-        for (size_t i = 1; i < padded; ++i) {
-            vl = std::min(vl, rotated[i]);
-            vr = std::max(vr, rotated[i]);
+        bool has_finite_rot = false;
+        float vl = 0.0f;
+        float vr = 0.0f;
+        for (size_t i = 0; i < padded; ++i) {
+            if (!std::isfinite(rotated[i])) {
+                continue;
+            }
+            if (!has_finite_rot) {
+                vl = rotated[i];
+                vr = rotated[i];
+                has_finite_rot = true;
+            } else {
+                vl = std::min(vl, rotated[i]);
+                vr = std::max(vr, rotated[i]);
+            }
         }
-        state.vl = vl;
-        state.delta = (vr - vl) / 15.0f;
+        if (!has_finite_rot) {
+            state.dist_to_centroid = 0.0f;
+            return state;
+        }
 
-        const float inv_delta = state.delta > 0.0f ? 1.0f / state.delta : 0.0f;
+        const double range = static_cast<double>(vr) - static_cast<double>(vl);
+        state.vl = vl;
+        state.delta =
+            (std::isfinite(range) && range > 0.0) ? static_cast<float>(range / 15.0) : 0.0f;
+
+        const double inv_delta = (std::isfinite(range) && range > 0.0) ? (15.0 / range) : 0.0;
         uint64_t sum_u = 0;
         for (size_t i = 0; i < padded; ++i) {
-            const float scaled = (rotated[i] - vl) * inv_delta;
-            const int u = std::clamp(static_cast<int>(scaled + 0.5f), 0, 15);
+            double scaled = 0.0;
+            if (std::isfinite(rotated[i])) {
+                scaled = (static_cast<double>(rotated[i]) - static_cast<double>(vl)) * inv_delta;
+                if (!std::isfinite(scaled)) {
+                    scaled = 0.0;
+                }
+            }
+            const int u = static_cast<int>(std::clamp(std::floor(scaled + 0.5), 0.0, 15.0));
             sum_u += static_cast<uint64_t>(u);
             for (size_t j = 0; j < 4; ++j) {
                 if ((u >> j) & 1) {
@@ -966,6 +1042,9 @@ struct RaBitQStore {
 
         const float qd = qs.dist_to_centroid;
         const float cd = dist_to_centroid[dense_id];
+        if (!std::isfinite(qd) || !std::isfinite(cd)) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
         if (qd <= 0.0f || cd <= 0.0f) {
             return std::max(0.0f, qd * qd + cd * cd);
         }
@@ -974,7 +1053,7 @@ struct RaBitQStore {
         const size_t nb = qs.plane_bytes;
 
         const uint32_t pc = (dense_id < code_popcount.size())
-                                ? static_cast<uint32_t>(code_popcount[dense_id])
+                                ? code_popcount[dense_id]
                                 : detail::popcount_bytes(code_ptr, nb);
         const uint64_t su = detail::and_popcount_4planes(code_ptr, qs.planes.data(), nb);
 
@@ -982,7 +1061,10 @@ struct RaBitQStore {
             qs.vl * static_cast<float>(pc) + qs.delta * static_cast<float>(su);
         const float ip_xq =
             (2.0f * sum_selected - qs.sum_q) * rotation_->inv_sqrt_padded();
-        const float est = std::clamp(ip_xq / ip_quant[dense_id], -1.0f, 1.0f);
+        const float ip_q = (std::isfinite(ip_quant[dense_id]) && ip_quant[dense_id] > kRaBitQEpsilon)
+                               ? ip_quant[dense_id]
+                               : 1.0f;
+        const float est = std::clamp(ip_xq / ip_q, -1.0f, 1.0f);
 
         const float dist_sq = qd * qd + cd * cd - 2.0f * qd * cd * est;
         return std::max(0.0f, dist_sq);
@@ -1006,7 +1088,7 @@ struct RaBitQStore {
     /// Memory usage in bytes
     [[nodiscard]] size_t memory_bytes() const {
         return bits.size() + dist_to_centroid.size() * sizeof(float) +
-               ip_quant.size() * sizeof(float) + code_popcount.size() * sizeof(uint16_t) +
+               ip_quant.size() * sizeof(float) + code_popcount.size() * sizeof(uint32_t) +
                centroid.size() * sizeof(float) +
                (rotation_ ? rotation_->memory_bytes() : 0);
     }

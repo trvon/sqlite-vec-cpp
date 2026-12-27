@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <type_traits>
 #include "../concepts/distance_metric.hpp"
@@ -19,6 +21,56 @@
 #include "../simd/x86_dispatch.hpp"
 
 namespace sqlite_vec_cpp::distances {
+
+namespace detail {
+
+inline float cosine_distance_float_rescaled(std::span<const float> a, std::span<const float> b) {
+    float max_a = 0.0f;
+    float max_b = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::isnan(a[i]) || std::isnan(b[i])) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+        max_a = std::max(max_a, std::abs(a[i]));
+        max_b = std::max(max_b, std::abs(b[i]));
+    }
+    if (!std::isfinite(max_a) || !std::isfinite(max_b)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    constexpr float kMinNormal = std::numeric_limits<float>::min();
+    if (max_a < kMinNormal || max_b < kMinNormal) {
+        return 1.0f;
+    }
+    const double inv_a = 1.0 / static_cast<double>(max_a);
+    const double inv_b = 1.0 / static_cast<double>(max_b);
+    double dot_d = 0.0;
+    double a_mag_d = 0.0;
+    double b_mag_d = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double av = static_cast<double>(a[i]) * inv_a;
+        const double bv = static_cast<double>(b[i]) * inv_b;
+        dot_d += av * bv;
+        a_mag_d += av * av;
+        b_mag_d += bv * bv;
+    }
+    const double denom_d = std::sqrt(a_mag_d) * std::sqrt(b_mag_d);
+    if (!std::isfinite(denom_d) || denom_d <= 0.0) {
+        return 1.0f;
+    }
+    const double sim = std::clamp(dot_d / denom_d, -1.0, 1.0);
+    return static_cast<float>(1.0 - sim);
+}
+
+inline float finalize_cosine_distance(float dot, float a_mag, float b_mag) {
+    const float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
+    if (denom < 1e-8f) {
+        return 1.0f;
+    }
+    const float sim = std::clamp(dot / denom, -1.0f, 1.0f);
+    return 1.0f - sim;
+}
+
+} // namespace detail
 
 /// Cosine distance = 1 - cosine_similarity
 /// cosine_similarity = dot(a,b) / (||a|| * ||b||)
@@ -38,12 +90,14 @@ float cosine_distance_fallback(std::span<const T> a, std::span<const T> b) {
         b_mag += b_val * b_val;
     }
 
-    float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
-    if (denom < 1e-8f) {
-        return 1.0f;
+    if constexpr (std::is_same_v<T, float>) {
+        if (!std::isfinite(dot) || !std::isfinite(a_mag) || !std::isfinite(b_mag) ||
+            a_mag < 1e-30f || b_mag < 1e-30f) {
+            return detail::cosine_distance_float_rescaled(a, b);
+        }
     }
-    // Return 1 - similarity to convert to distance
-    return 1.0f - (dot / denom);
+
+    return detail::finalize_cosine_distance(dot, a_mag, b_mag);
 }
 
 /// Specialized for floating-point (same as fallback, but explicit)
@@ -63,11 +117,14 @@ float cosine_distance_float(std::span<const T> a, std::span<const T> b) {
         b_mag += b_val * b_val;
     }
 
-    float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
-    if (denom < 1e-8f) {
-        return 1.0f;
+    if constexpr (std::is_same_v<T, float>) {
+        if (!std::isfinite(dot) || !std::isfinite(a_mag) || !std::isfinite(b_mag) ||
+            a_mag < 1e-30f || b_mag < 1e-30f) {
+            return detail::cosine_distance_float_rescaled(a, b);
+        }
     }
-    return 1.0f - (dot / denom);
+
+    return detail::finalize_cosine_distance(dot, a_mag, b_mag);
 }
 
 /// Specialized for integer types
@@ -87,11 +144,7 @@ float cosine_distance_int(std::span<const T> a, std::span<const T> b) {
         b_mag += b_val * b_val;
     }
 
-    float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
-    if (denom < 1e-8f) {
-        return 1.0f;
-    }
-    return 1.0f - (dot / denom);
+    return detail::finalize_cosine_distance(dot, a_mag, b_mag);
 }
 
 // Forward declarations for SIMD implementations (if needed)
@@ -122,11 +175,11 @@ float cosine_distance(std::span<const T> a, std::span<const T> b) {
             float a_mag = 0.0f;
             float b_mag = 0.0f;
             x86::cosine_terms_avx2(a.data(), b.data(), a.size(), dot, a_mag, b_mag);
-            const float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
-            if (denom < 1e-8f) {
-                return 1.0f;
+            if (!std::isfinite(dot) || !std::isfinite(a_mag) || !std::isfinite(b_mag) ||
+                a_mag < 1e-30f || b_mag < 1e-30f) {
+                return detail::cosine_distance_float_rescaled(a, b);
             }
-            return 1.0f - (dot / denom);
+            return detail::finalize_cosine_distance(dot, a_mag, b_mag);
         }
 #endif
         return cosine_distance_float(a, b);

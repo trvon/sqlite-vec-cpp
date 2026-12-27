@@ -1,0 +1,6 @@
+{
+  "compile_commands": "build/compile_commands.json",
+  "origin": "all",
+  "std": "c++20",
+  "max_cache_mb": 512
+}

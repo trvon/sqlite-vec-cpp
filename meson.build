@@ -6,6 +6,7 @@ project('sqlite-vec-cpp', 'cpp',
     'werror=false',
     'buildtype=debugoptimized',
     'b_ndebug=if-release',
+    'b_pie=true',
   ],
   meson_version: '>=0.63.0'
 )
@@ -38,6 +39,9 @@ if meson.is_cross_build() and (get_option('enable_simd_avx') or get_option('enab
   warning('Cross-build with CPU-specific SIMD tuning enabled. Ensure these options match the target CPU; portable defaults leave them disabled.')
 endif
 
+# Helper: check SIMD support via runtime test (native) or compile test (cross).
+can_run = meson.can_run_host_binaries()
+
 # ARM NEON Detection (AArch64 has NEON by default)
 has_neon = false
 has_arm_dotprod = false
@@ -51,6 +55,9 @@ if host_cpu == 'aarch64'
 
     if get_option('enable_simd_dotprod')
       # Check for ARMv8.2+ DotProd instruction (vdotq_s32).
+      # Use cpp.run() on native builds so non-DotProd AArch64 CPUs never SIGILL.
+      # On cross builds, only enable on darwin (Apple Silicon guarantees DotProd)
+      # to keep generic Linux AArch64 cross-builds portable.
       dotprod_test = '''
       #include <arm_neon.h>
       int main() {
@@ -58,18 +65,28 @@ if host_cpu == 'aarch64'
           int8x16_t b = vdupq_n_s8(2);
           int32x4_t c = vdupq_n_s32(0);
           c = vdotq_s32(c, a, b);
-          return vgetq_lane_s32(c, 0);
+          return vgetq_lane_s32(c, 0) == 8 ? 0 : 1;
       }
       '''
-      if cpp.compiles(dotprod_test, args: ['-march=armv8.2-a+dotprod'], name: 'ARM DotProd (vdotq_s32)')
+      dotprod_ok = false
+      if can_run
+        dotprod_run = cpp.run(dotprod_test, args: ['-march=armv8.2-a+dotprod'], name: 'ARM DotProd (vdotq_s32, runtime)')
+        dotprod_ok = dotprod_run.compiled() and dotprod_run.returncode() == 0
+      elif host_machine.system() == 'darwin'
+        dotprod_ok = cpp.compiles(dotprod_test, args: ['-march=armv8.2-a+dotprod'], name: 'ARM DotProd (vdotq_s32, darwin cross)')
+      else
+        message('ARM DotProd: skipped on non-darwin cross-build for portability')
+      endif
+
+      if dotprod_ok
         has_arm_dotprod = true
         simd_args += '-march=armv8.2-a+dotprod'
-        message('ARM DotProd: enabled (non-portable opt-in)')
-      else
-        message('ARM DotProd: requested but not available for this toolchain')
+        message('ARM DotProd: enabled')
+      elif can_run or host_machine.system() == 'darwin'
+        message('ARM DotProd: requested but not available for this toolchain/CPU')
       endif
     else
-      message('ARM DotProd: disabled by default (enable_simd_dotprod=false)')
+      message('ARM DotProd: disabled by user (enable_simd_dotprod=false)')
     endif
   else
     message('NEON: disabled by user')
@@ -110,9 +127,6 @@ has_avx = false
 has_avx2 = false
 has_fma = false
 has_avx512 = false
-
-# Helper: check SIMD support via runtime test (native) or compile test (cross).
-can_run = meson.can_run_host_binaries()
 
 if host_cpu in ['x86', 'x86_64']
   if get_option('enable_simd_avx')
@@ -253,6 +267,100 @@ if has_std_expected
   add_project_arguments('-DHAS_CPP23_EXPECTED', language: 'cpp')
 else
   message('std::expected not available with ' + build_cpp_std + ', using fallback Expected<T, E>')
+endif
+
+# =============================================================================
+# Hardening, Compile-Time Safety, Sanitizer & libFuzzer Flags
+# =============================================================================
+extra_cpp_args = []
+extra_link_args = []
+
+if get_option('enable_hardening')
+  if cpp.get_id() == 'msvc' or cpp.get_id() == 'clang-cl'
+    extra_cpp_args += ['/GS', '/sdl']
+    if cpp.has_argument('/guard:cf')
+      extra_cpp_args += '/guard:cf'
+      extra_link_args += '/guard:cf'
+    endif
+  else
+    extra_cpp_args += '-D_GLIBCXX_ASSERTIONS'
+    _libcxx_mode = get_option('libcxx_hardening')
+    if _libcxx_mode != 'none' and cpp.get_id() == 'clang'
+      extra_cpp_args += '-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_' + _libcxx_mode.to_upper()
+    endif
+    extra_cpp_args += cpp.get_supported_arguments(
+      '-fstack-protector-strong',
+      '-fstack-clash-protection',
+    )
+    if host_machine.system() == 'linux'
+      if host_cpu == 'x86_64'
+        extra_cpp_args += cpp.get_supported_arguments('-fcf-protection=full')
+      elif host_cpu == 'aarch64'
+        extra_cpp_args += cpp.get_supported_arguments('-mbranch-protection=standard')
+      endif
+      foreach _lf : ['-Wl,-z,relro', '-Wl,-z,now', '-Wl,-z,noexecstack']
+        if cpp.has_link_argument(_lf)
+          extra_link_args += _lf
+        endif
+      endforeach
+    endif
+    if get_option('optimization') not in ['0', 'g']
+      extra_cpp_args += ['-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3']
+      extra_cpp_args += cpp.get_supported_arguments('-ftrivial-auto-var-init=zero')
+    endif
+  endif
+endif
+
+# Compile-time safety checks (Clang)
+# Note: -Werror=thread-safety is omitted until hnsw_threading.hpp carries
+# Clang capability annotations on its wrapper lock/unlock methods.
+if cpp.get_id() == 'clang'
+  extra_cpp_args += cpp.get_supported_arguments(
+    '-Werror=dangling',
+    '-Werror=return-stack-address',
+    '-Wthread-safety',
+  )
+endif
+
+# Sanitizer ergonomics
+_san = '@0@'.format(get_option('b_sanitize'))
+if _san not in ['none', '[]', '']
+  extra_cpp_args += cpp.get_supported_arguments('-fno-omit-frame-pointer')
+  if _san.contains('undefined')
+    extra_cpp_args += cpp.get_supported_arguments('-fno-sanitize-recover=undefined')
+  endif
+endif
+
+# libFuzzer coverage instrumentation
+has_libfuzzer = false
+if get_option('enable_fuzz')
+  if cpp.get_id() != 'clang'
+    warning('sqlite-vec-cpp: enable_fuzz=true ignored; libFuzzer requires clang')
+  else
+    _libfuzzer_probe = '''
+    #include <cstddef>
+    #include <cstdint>
+    extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t*, std::size_t) { return 0; }
+    '''
+    if cpp.has_argument('-fsanitize=fuzzer-no-link') and cpp.links(_libfuzzer_probe, args: ['-fsanitize=fuzzer'], name: 'libFuzzer runtime')
+      has_libfuzzer = true
+      extra_cpp_args += ['-fsanitize=fuzzer-no-link', '-fno-omit-frame-pointer']
+      if _san in ['none', '[]', '']
+        extra_cpp_args += ['-fsanitize=address,undefined', '-fno-sanitize-recover=undefined']
+        extra_link_args += ['-fsanitize=address,undefined']
+      endif
+      message('sqlite-vec-cpp: libFuzzer coverage instrumentation enabled project-wide')
+    else
+      warning('sqlite-vec-cpp: enable_fuzz=true ignored; libFuzzer runtime unavailable for this clang')
+    endif
+  endif
+endif
+
+if extra_cpp_args.length() > 0
+  add_project_arguments(extra_cpp_args, language: 'cpp')
+endif
+if extra_link_args.length() > 0
+  add_project_link_arguments(extra_link_args, language: 'cpp')
 endif
 
 # SQLite3 dependency
@@ -406,13 +514,20 @@ if get_option('enable_benchmarks')
   subdir('benchmarks')
 endif
 
+# Optional: fuzz harnesses
+if get_option('enable_fuzz')
+  subdir('tests/fuzz')
+endif
+
 # Summary
 summary({
   'C++ Standard': build_cpp_std,
   'std::expected': has_std_expected,
   'SQLite Version': sqlite3_dep.version(),
   'Build Type': buildtype,
+  'Hardening': get_option('enable_hardening'),
   'Tests': get_option('enable_tests'),
+  'Fuzz harnesses': has_libfuzzer,
   'Examples': get_option('enable_examples'),
   'Benchmarks': get_option('enable_benchmarks'),
 }, section: 'Configuration')

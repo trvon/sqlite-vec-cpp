@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <span>
 #include <stdexcept>
@@ -116,18 +117,42 @@ VectorView(const std::vector<T, Alloc>&) -> VectorView<const T>;
 // Helper functions
 
 /// Create VectorView from raw SQLite blob
+/// Validates size multiple and pointer alignment to prevent misaligned-pointer UB.
 template <concepts::VectorElement T>
 [[nodiscard]] VectorView<const T> vector_view_from_blob(const void* blob, std::size_t byte_size) {
-    assert(byte_size % sizeof(T) == 0 && "Blob size must be multiple of element size");
+    if (byte_size == 0) {
+        return VectorView<const T>{static_cast<const T*>(nullptr), 0};
+    }
+    if (blob == nullptr) {
+        throw std::invalid_argument("vector_view_from_blob: null blob with non-zero byte_size");
+    }
+    if (byte_size % sizeof(T) != 0) {
+        throw std::invalid_argument(
+            "vector_view_from_blob: blob size must be a multiple of element size");
+    }
+    if (reinterpret_cast<std::uintptr_t>(blob) % alignof(T) != 0) {
+        throw std::invalid_argument(
+            "vector_view_from_blob: blob pointer is misaligned for element type; "
+            "use vector_from_blob() to copy unaligned data safely");
+    }
     const auto* typed_data = static_cast<const T*>(blob);
     const std::size_t num_elements = byte_size / sizeof(T);
     return VectorView<const T>{typed_data, num_elements};
 }
 
-/// Convert blob to vector (copies data)
+/// Convert blob to vector (copies data safely regardless of alignment)
 template <concepts::VectorElement T>
 [[nodiscard]] std::vector<T> vector_from_blob(const void* blob, std::size_t byte_size) {
-    assert(byte_size % sizeof(T) == 0 && "Blob size must be multiple of element size");
+    if (byte_size == 0) {
+        return {};
+    }
+    if (blob == nullptr) {
+        throw std::invalid_argument("vector_from_blob: null blob with non-zero byte_size");
+    }
+    if (byte_size % sizeof(T) != 0) {
+        throw std::invalid_argument(
+            "vector_from_blob: blob size must be a multiple of element size");
+    }
     const std::size_t num_elements = byte_size / sizeof(T);
     std::vector<T> result(num_elements);
     std::memcpy(result.data(), blob, byte_size);

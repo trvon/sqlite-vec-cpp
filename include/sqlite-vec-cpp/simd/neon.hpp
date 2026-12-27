@@ -1,14 +1,55 @@
 #pragma once
 
-#ifdef SQLITE_VEC_ENABLE_NEON
-
-#include <arm_neon.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <span>
 
+#ifdef SQLITE_VEC_ENABLE_NEON
+
+#include <arm_neon.h>
+
 namespace sqlite_vec_cpp::distances::simd {
+
+inline float cosine_distance_float_rescaled_neon(std::span<const float> a,
+                                                 std::span<const float> b) {
+    float max_a = 0.0f;
+    float max_b = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::isnan(a[i]) || std::isnan(b[i])) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+        max_a = std::max(max_a, std::abs(a[i]));
+        max_b = std::max(max_b, std::abs(b[i]));
+    }
+    if (!std::isfinite(max_a) || !std::isfinite(max_b)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    constexpr float kMinNormal = std::numeric_limits<float>::min();
+    if (max_a < kMinNormal || max_b < kMinNormal) {
+        return 1.0f;
+    }
+    const double inv_a = 1.0 / static_cast<double>(max_a);
+    const double inv_b = 1.0 / static_cast<double>(max_b);
+    double dot_d = 0.0;
+    double a_mag_d = 0.0;
+    double b_mag_d = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double av = static_cast<double>(a[i]) * inv_a;
+        const double bv = static_cast<double>(b[i]) * inv_b;
+        dot_d += av * bv;
+        a_mag_d += av * av;
+        b_mag_d += bv * bv;
+    }
+    const double denom_d = std::sqrt(a_mag_d) * std::sqrt(b_mag_d);
+    if (!std::isfinite(denom_d) || denom_d <= 0.0) {
+        return 1.0f;
+    }
+    const double sim = std::clamp(dot_d / denom_d, -1.0, 1.0);
+    return static_cast<float>(1.0 - sim);
+}
 
 inline float l2_squared_distance_float_neon(std::span<const float> a, std::span<const float> b) {
     const std::size_t size = a.size();
@@ -270,11 +311,15 @@ inline float cosine_distance_float_neon(std::span<const float> a, std::span<cons
     }
 
     // Compute cosine distance
+    if (!std::isfinite(dot) || !std::isfinite(a_mag) || !std::isfinite(b_mag) || a_mag < 1e-30f ||
+        b_mag < 1e-30f) {
+        return cosine_distance_float_rescaled_neon(a, b);
+    }
     float denom = std::sqrt(a_mag) * std::sqrt(b_mag);
     if (denom < 1e-8f) {
         return 1.0f; // Avoid division by zero
     }
-    return 1.0f - (dot / denom);
+    return 1.0f - std::clamp(dot / denom, -1.0f, 1.0f);
 }
 
 /// NEON-optimized inner product distance for int8 vectors (widening, no DotProd required)
@@ -358,7 +403,7 @@ inline float cosine_distance_int8_neon(std::span<const std::int8_t> a,
     if (denom < 1e-8f) {
         return 1.0f;
     }
-    return 1.0f - (static_cast<float>(dot_scalar) / denom);
+    return 1.0f - std::clamp(static_cast<float>(dot_scalar) / denom, -1.0f, 1.0f);
 }
 
 /// NEON-optimized dot product for int8 vectors using DotProd instruction
@@ -474,7 +519,7 @@ inline float cosine_distance_int8_neon_dotprod(std::span<const std::int8_t> a,
     if (denom < 1e-8f) {
         return 1.0f; // Avoid division by zero
     }
-    return 1.0f - (static_cast<float>(dot) / denom);
+    return 1.0f - std::clamp(static_cast<float>(dot) / denom, -1.0f, 1.0f);
 }
 /// NEON-optimized inner product distance for int8 vectors using DotProd instruction
 /// Reuses the fast dot product path and converts to distance.

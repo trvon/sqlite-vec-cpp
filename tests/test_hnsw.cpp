@@ -1518,6 +1518,133 @@ void test_concurrent_insert_search_stress() {
               << insert_count << " concurrent inserts, all results valid" << std::endl;
 }
 
+void test_filtered_and_deleted_returns_full_k() {
+    std::cout << "Test 24: Filtered & soft-deleted search returns full k..." << std::endl;
+
+    constexpr size_t num_vectors = 250;
+    constexpr size_t dim = 16;
+    constexpr size_t k = 10;
+    constexpr size_t ef = 20;
+
+    std::mt19937 rng(707);
+    HNSWIndex<float, L2Metric<float>> index;
+    std::vector<float> query(dim, 0.0f);
+
+    // Insert 60 vectors very close to origin (will be deleted/filtered out)
+    // and 190 vectors further away.
+    for (size_t i = 0; i < num_vectors; ++i) {
+        std::vector<float> v(dim);
+        const float radius = (i < 60) ? 0.05f : 2.0f + static_cast<float>(i - 60) * 0.01f;
+        for (size_t d = 0; d < dim; ++d) {
+            v[d] = radius * (d == 0 ? 1.0f : 0.01f * static_cast<float>(d));
+        }
+        index.insert_single_threaded(i, std::span{v});
+    }
+
+    // Filter out the closest 60 nodes (3x ef!) — search must NOT terminate early
+    auto filter = [](size_t id) { return id >= 60; };
+    auto filtered = index.search_with_filter(std::span{query}, k, ef, filter);
+    assert(filtered.size() == k);
+    for (const auto& [id, dist] : filtered) {
+        assert(id >= 60);
+        assert(std::isfinite(dist));
+    }
+
+    // Now soft-delete the closest 60 nodes and search without filter
+    for (size_t i = 0; i < 60; ++i) {
+        index.remove(i);
+    }
+    auto after_delete = index.search_read_mostly(std::span{query}, k, ef);
+    assert(after_delete.size() == k);
+    for (const auto& [id, dist] : after_delete) {
+        assert(id >= 60);
+        assert(std::isfinite(dist));
+    }
+
+    std::cout << "  ✓ Filtered & soft-deleted search returned full k=" << k << std::endl;
+}
+
+void test_sparse_id_single_threaded_no_oom() {
+    std::cout << "Test 25: Sparse-ID insert_single_threaded avoids OOM..." << std::endl;
+
+    HNSWIndex<float, L2Metric<float>> index;
+    std::vector<float> v1 = {1.0f, 2.0f, 3.0f, 4.0f};
+    std::vector<float> v2 = {1.1f, 2.1f, 3.1f, 4.1f};
+
+    const size_t sparse_id = 50'000'000;
+    const uint64_t gen0 = index.mutation_generation();
+    index.insert_single_threaded(sparse_id, std::span{v1});
+    const uint64_t gen1 = index.mutation_generation();
+    assert(gen1 > gen0 && "first-node insert_single_threaded must bump mutation_generation_");
+
+    index.insert_single_threaded(sparse_id + 7, std::span{v2});
+    assert(index.mutation_generation() > gen1);
+    assert(index.flat_lookup_size() == 0 && "sparse ID must not allocate huge flat_lookup_");
+    assert(index.get_node(sparse_id) != nullptr);
+
+    std::vector<float> copied;
+    assert(index.copy_node_vector(sparse_id, copied));
+    assert(copied == v1);
+    assert(!index.copy_node_vector(sparse_id + 999, copied));
+
+    auto snap = index.snapshotPersistableNodes(std::array<size_t, 2>{sparse_id, sparse_id + 7});
+    assert(snap.size() == 2);
+
+    auto results = index.search(std::span{v1}, 2, 10);
+    assert(results.size() == 2);
+    assert(results[0].first == sparse_id);
+
+    std::cout << "  ✓ Sparse-ID insert, copy_node_vector, and snapshotPersistableNodes passed"
+              << std::endl;
+}
+
+void test_build_parallel_bumps_generation() {
+    std::cout << "Test 26: build_parallel bumps mutation_generation_..." << std::endl;
+
+    constexpr size_t n = 40;
+    constexpr size_t dim = 16;
+    std::mt19937 rng(808);
+    std::vector<std::vector<float>> vecs;
+    std::vector<std::span<const float>> spans;
+    std::vector<size_t> ids;
+    for (size_t i = 0; i < n; ++i) {
+        vecs.push_back(generate_vector(dim, rng));
+        spans.emplace_back(vecs.back());
+        ids.push_back(i);
+    }
+
+    HNSWIndex<float, L2Metric<float>> index;
+    index.insert(ids[0], spans[0]);
+    const uint64_t gen_before = index.mutation_generation();
+
+    // Force batched path (batch_size = 8 < n - 1)
+    index.build_parallel(std::span{ids}.subspan(1), std::span{spans}.subspan(1), 2, 8);
+    assert(index.mutation_generation() > gen_before);
+    assert(index.size() == n);
+
+    std::cout << "  ✓ build_parallel bumps mutation_generation_ in batched mode" << std::endl;
+}
+
+void test_thread_local_rng_distinct_seeds() {
+    std::cout << "Test 27: ThreadLocalRNG respects distinct seeds on same thread..." << std::endl;
+
+    ThreadLocalRNG rng_a(111);
+    ThreadLocalRNG rng_b(222);
+    ThreadLocalRNG rng_a_copy(111);
+
+    std::vector<float> seq_a, seq_b, seq_a_copy;
+    for (int i = 0; i < 16; ++i) {
+        seq_a.push_back(rng_a.random());
+        seq_b.push_back(rng_b.random());
+        seq_a_copy.push_back(rng_a_copy.random());
+    }
+
+    assert(seq_a == seq_a_copy && "same seed must produce identical sequence");
+    assert(seq_a != seq_b && "different seeds on same thread must not reuse RNG state");
+
+    std::cout << "  ✓ ThreadLocalRNG isolates distinct seeds per instance" << std::endl;
+}
+
 int main() {
     std::cout << "Running HNSW tests...\n" << std::endl;
 
@@ -1560,6 +1687,10 @@ int main() {
     test_inner_product_distance_correctness();
 
     test_concurrent_insert_search_stress();
+    test_filtered_and_deleted_returns_full_k();
+    test_sparse_id_single_threaded_no_oom();
+    test_build_parallel_bumps_generation();
+    test_thread_local_rng_distinct_seeds();
 
     std::cout << "\nAll HNSW tests passed!" << std::endl;
     return 0;

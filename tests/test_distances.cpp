@@ -354,6 +354,62 @@ void test_float_dispatch_matches_scalar() {
     std::cout << "  ✓ float dispatch matches scalar" << std::endl;
 }
 
+void test_hamming_trailing_bits_masked() {
+    std::cout << "Testing hamming trailing-bit masking..." << std::endl;
+
+    // 10 bits: byte 0 has bits 0..7, byte 1 uses only bits 0..1; bits 2..7 are unused.
+    std::vector<std::uint8_t> a = {0b10101010, 0b11111101};
+    std::vector<std::uint8_t> b = {0b10101010, 0b00000001};
+    assert(hamming_distance(std::span<const std::uint8_t>(a), std::span<const std::uint8_t>(b),
+                            10) == 0.0f);
+
+    // Flip bit 1 (within the 10-bit range) -> distance must be 1.0
+    b[1] = 0b00000011;
+    assert(hamming_distance(std::span<const std::uint8_t>(a), std::span<const std::uint8_t>(b),
+                            10) == 1.0f);
+
+    // 5 bits in a single byte: upper 3 bits differ, lower 5 bits match -> distance 0
+    std::vector<std::uint8_t> c = {0b11101010};
+    std::vector<std::uint8_t> d = {0b00001010};
+    assert(hamming_distance(std::span<const std::uint8_t>(c), std::span<const std::uint8_t>(d),
+                            5) == 0.0f);
+
+    std::cout << "  ✓ hamming trailing bits masked" << std::endl;
+}
+
+void test_cosine_clamp_and_extreme_magnitudes() {
+    std::cout << "Testing cosine clamp and extreme magnitudes..." << std::endl;
+
+    // Identical vectors must never produce negative cosine distance
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (std::size_t n : {4, 16, 64, 384}) {
+        std::vector<float> v(n);
+        for (float& x : v)
+            x = dist(rng);
+        float d_same = cosine_distance(std::span<const float>(v), std::span<const float>(v));
+        assert(std::isfinite(d_same) && d_same >= 0.0f && d_same <= 1e-5f);
+
+        std::vector<float> neg(n);
+        for (std::size_t i = 0; i < n; ++i)
+            neg[i] = -v[i];
+        float d_opp = cosine_distance(std::span<const float>(v), std::span<const float>(neg));
+        assert(std::isfinite(d_opp) && d_opp <= 2.0f && d_opp >= 2.0f - 1e-5f);
+    }
+
+    // Extreme large magnitudes (> 1e19f) must not overflow to Inf/Inf = NaN
+    std::vector<float> huge(32, 1e25f);
+    float d_huge = cosine_distance(std::span<const float>(huge), std::span<const float>(huge));
+    assert(std::isfinite(d_huge) && d_huge >= 0.0f && d_huge <= 1e-5f);
+
+    // Extreme small normal magnitudes (< 1e-19f) must not underflow to 1.0
+    std::vector<float> tiny(32, 1e-25f);
+    float d_tiny = cosine_distance(std::span<const float>(tiny), std::span<const float>(tiny));
+    assert(std::isfinite(d_tiny) && d_tiny >= 0.0f && d_tiny <= 1e-5f);
+
+    std::cout << "  ✓ cosine clamp and extreme magnitudes passed" << std::endl;
+}
+
 int main() {
     try {
         test_l2_distance();
@@ -365,6 +421,8 @@ int main() {
         test_simd_consistency();
         test_int8_neon_consistency();
         test_float_dispatch_matches_scalar();
+        test_hamming_trailing_bits_masked();
+        test_cosine_clamp_and_extreme_magnitudes();
 
         std::cout << "\nAll distance metric tests passed! ✓" << std::endl;
         return 0;

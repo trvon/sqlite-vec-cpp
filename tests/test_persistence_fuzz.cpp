@@ -37,6 +37,24 @@ void patch_u64(std::vector<uint8_t>& blob, size_t offset, uint64_t value) {
     }
 }
 
+struct SqliteErrGuard {
+    char* msg = nullptr;
+    SqliteErrGuard() = default;
+    SqliteErrGuard(const SqliteErrGuard&) = delete;
+    SqliteErrGuard& operator=(const SqliteErrGuard&) = delete;
+    ~SqliteErrGuard() { reset(); }
+    void reset() {
+        if (msg) {
+            sqlite3_free(msg);
+            msg = nullptr;
+        }
+    }
+    char** out() {
+        reset();
+        return &msg;
+    }
+};
+
 template <typename Fn> bool throws_runtime_error(Fn&& fn) {
     try {
         fn();
@@ -196,12 +214,12 @@ void test_load_index_corrupt_shadow_rows() {
     sqlite3* db = nullptr;
     int rc = sqlite3_open(":memory:", &db);
     assert(rc == SQLITE_OK);
-    char* err = nullptr;
-    rc = save_hnsw_index(db, "main", "fuzz", index, &err);
+    SqliteErrGuard err;
+    rc = save_hnsw_index(db, "main", "fuzz", index, err.out());
     assert(rc == SQLITE_OK);
 
     {
-        auto loaded = load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz", &err);
+        auto loaded = load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz", err.out());
         assert(loaded.size() == index.size());
     }
 
@@ -209,9 +227,8 @@ void test_load_index_corrupt_shadow_rows() {
                       nullptr, nullptr, nullptr);
     assert(rc == SQLITE_OK);
     assert(throws_runtime_error([&] {
-        char* e = nullptr;
-        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz", &e);
-        sqlite3_free(e);
+        SqliteErrGuard e;
+        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz", e.out());
     }));
 
     sqlite3_close(db);
@@ -234,8 +251,8 @@ void test_load_index_dangling_edges() {
     sqlite3* db = nullptr;
     int rc = sqlite3_open(":memory:", &db);
     assert(rc == SQLITE_OK);
-    char* err = nullptr;
-    rc = save_hnsw_index(db, "main", "fuzz2", index, &err);
+    SqliteErrGuard err;
+    rc = save_hnsw_index(db, "main", "fuzz2", index, err.out());
     assert(rc == SQLITE_OK);
 
     const size_t victim = (index.entry_point() + 1) % 64;
@@ -244,7 +261,7 @@ void test_load_index_dangling_edges() {
     rc = sqlite3_exec(db, del.c_str(), nullptr, nullptr, nullptr);
     assert(rc == SQLITE_OK);
 
-    auto loaded = load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz2", &err);
+    auto loaded = load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz2", err.out());
     assert(loaded.size() == index.size() - 1);
 
     auto query = generate_vector(kDim, rng);
@@ -260,9 +277,8 @@ void test_load_index_dangling_edges() {
     rc = sqlite3_exec(db, del_entry.c_str(), nullptr, nullptr, nullptr);
     assert(rc == SQLITE_OK);
     assert(throws_runtime_error([&] {
-        char* e = nullptr;
-        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz2", &e);
-        sqlite3_free(e);
+        SqliteErrGuard e;
+        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz2", e.out());
     }));
 
     sqlite3_close(db);
@@ -285,17 +301,16 @@ void test_entry_point_blob_corruption() {
     sqlite3* db = nullptr;
     int rc = sqlite3_open(":memory:", &db);
     assert(rc == SQLITE_OK);
-    char* err = nullptr;
-    rc = save_hnsw_index(db, "main", "fuzz3", index, &err);
+    SqliteErrGuard err;
+    rc = save_hnsw_index(db, "main", "fuzz3", index, err.out());
     assert(rc == SQLITE_OK);
 
     rc = sqlite3_exec(db, "UPDATE fuzz3_hnsw_meta SET value = x'00' WHERE key = 'entry_point'",
                       nullptr, nullptr, nullptr);
     assert(rc == SQLITE_OK);
     assert(throws_runtime_error([&] {
-        char* e = nullptr;
-        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz3", &e);
-        sqlite3_free(e);
+        SqliteErrGuard e;
+        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz3", e.out());
     }));
 
     auto [ep_id, ep_layer, max_id] =
@@ -307,6 +322,246 @@ void test_entry_point_blob_corruption() {
     sqlite3_close(db);
     std::cout << "  ✓ undersized entry point rejected; checkpoint info degrades safely"
               << std::endl;
+}
+
+void test_mixed_dim_and_oob_entry_layer() {
+    std::cout << "Fuzz 9: mixed-dim nodes & out-of-bounds entry_point_layer..." << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    std::mt19937 rng(777);
+
+    Index index;
+    for (size_t i = 0; i < 16; ++i) {
+        auto v = generate_vector(kDim, rng);
+        index.insert(i, std::span<const float>(v));
+    }
+
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(":memory:", &db);
+    assert(rc == SQLITE_OK);
+    SqliteErrGuard err;
+    rc = save_hnsw_index(db, "main", "fuzz4", index, err.out());
+    assert(rc == SQLITE_OK);
+
+    // 1) Inject a node with a different dimension (kDim + 4)
+    {
+        auto wrong_vec = generate_vector(kDim + 4, rng);
+        HNSWNode<float> bad_node(999, std::span<const float>(wrong_vec), 0);
+        auto bad_blob = serialize_hnsw_node(bad_node);
+
+        sqlite3_stmt* stmt = nullptr;
+        rc = sqlite3_prepare_v2(
+            db, "INSERT INTO fuzz4_hnsw_nodes (node_id, data) VALUES (999, ?)", -1, &stmt, nullptr);
+        assert(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, bad_blob.data(), static_cast<int>(bad_blob.size()),
+                          SQLITE_TRANSIENT);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+
+        assert(throws_runtime_error([&] {
+            SqliteErrGuard e;
+            (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz4", e.out());
+        }));
+
+        rc = sqlite3_exec(db, "DELETE FROM fuzz4_hnsw_nodes WHERE node_id = 999", nullptr, nullptr,
+                          nullptr);
+        assert(rc == SQLITE_OK);
+    }
+
+    // 2) Patch entry_point_layer to an out-of-bounds value (e.g., 32)
+    {
+        uint64_t bad_ep[2] = {index.entry_point(), 32};
+        sqlite3_stmt* stmt = nullptr;
+        rc = sqlite3_prepare_v2(
+            db, "UPDATE fuzz4_hnsw_meta SET value = ? WHERE key = 'entry_point'", -1, &stmt,
+            nullptr);
+        assert(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, bad_ep, sizeof(bad_ep), SQLITE_TRANSIENT);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+
+        assert(throws_runtime_error([&] {
+            SqliteErrGuard e;
+            (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "fuzz4", e.out());
+        }));
+    }
+
+    sqlite3_close(db);
+    std::cout << "  ✓ mixed-dim nodes and OOB entry_point_layer rejected cleanly" << std::endl;
+}
+
+void test_invalid_config_parameters() {
+    std::cout << "Fuzz 10: invalid HNSW Config parameters rejected..." << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    auto check_rejected = [](Index::Config cfg) {
+        auto blob = serialize_hnsw_config<float, L2Metric<float>>(cfg);
+        assert(throws_runtime_error(
+            [&] { (void)deserialize_hnsw_config<float, L2Metric<float>>(blob.data(), blob.size()); }));
+    };
+
+    {
+        Index::Config c;
+        c.M = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.M_max = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.M_max_0 = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ef_construction = 0;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = 0.0f;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = -1.0f;
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = std::numeric_limits<float>::quiet_NaN();
+        check_rejected(c);
+    }
+    {
+        Index::Config c;
+        c.ml_factor = std::numeric_limits<float>::infinity();
+        check_rejected(c);
+    }
+
+    std::cout << "  ✓ all invalid Config parameters rejected" << std::endl;
+}
+
+void test_overwrite_after_compaction_and_savepoint_nesting() {
+    std::cout << "Fuzz 11: save_hnsw_index overwrite after compaction & savepoint nesting..."
+              << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    std::mt19937 rng(888);
+
+    Index index;
+    for (size_t i = 0; i < 32; ++i) {
+        auto v = generate_vector(kDim, rng);
+        index.insert(i, std::span<const float>(v));
+    }
+    // Soft-delete half the nodes and save
+    for (size_t i = 0; i < 16; ++i) {
+        index.remove(i);
+    }
+
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(":memory:", &db);
+    assert(rc == SQLITE_OK);
+    SqliteErrGuard err;
+    rc = save_hnsw_index(db, "main", "compact_tbl", index, err.out());
+    assert(rc == SQLITE_OK);
+
+    // Now compact (eliminating nodes 0..15 and clearing deleted_ids) and save inside an outer txn
+    Index compacted = index.compact();
+    assert(compacted.size() == 16);
+    assert(compacted.deleted_ids_snapshot().empty());
+
+    rc = sqlite3_exec(db, "BEGIN TRANSACTION", nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+    rc = save_hnsw_index(db, "main", "compact_tbl", compacted, err.out());
+    assert(rc == SQLITE_OK);
+    rc = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+
+    // Reload and verify stale nodes (0..15) and stale deleted_ids meta row were purged
+    auto reloaded = load_hnsw_index<float, L2Metric<float>>(db, "main", "compact_tbl", err.out());
+    assert(reloaded.size() == 16);
+    assert(reloaded.deleted_ids_snapshot().empty());
+
+    // Also verify load_hnsw_nodes_incremental rejects node_id mismatch
+    {
+        auto v = generate_vector(kDim, rng);
+        HNSWNode<float> mismatched(12345, std::span<const float>(v), 0);
+        auto blob = serialize_hnsw_node(mismatched);
+        sqlite3_stmt* stmt = nullptr;
+        rc = sqlite3_prepare_v2(
+            db, "INSERT INTO compact_tbl_hnsw_nodes (node_id, data) VALUES (9999, ?)", -1, &stmt,
+            nullptr);
+        assert(rc == SQLITE_OK);
+        sqlite3_bind_blob(stmt, 1, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+        sqlite3_finalize(stmt);
+
+        assert(throws_runtime_error([&] {
+            SqliteErrGuard e;
+            (void)load_hnsw_nodes_incremental<float>(db, "main", "compact_tbl", 100, e.out());
+        }));
+    }
+
+    sqlite3_close(db);
+    std::cout << "  ✓ overwrite after compaction purged stale rows; nested SAVEPOINT succeeded"
+              << std::endl;
+}
+
+void test_deleted_ids_null_or_empty_rejected() {
+    std::cout << "Fuzz 12: NULL/empty deleted_ids metadata row rejected..." << std::endl;
+
+    using Index = HNSWIndex<float, L2Metric<float>>;
+    std::mt19937 rng(4242);
+
+    Index index;
+    for (size_t i = 0; i < 8; ++i) {
+        auto v = generate_vector(kDim, rng);
+        index.insert(i, std::span<const float>(v));
+    }
+
+    sqlite3* db = nullptr;
+    int rc = sqlite3_open(":memory:", &db);
+    assert(rc == SQLITE_OK);
+    SqliteErrGuard err;
+    rc = save_hnsw_index(db, "main", "delmeta", index, err.out());
+    assert(rc == SQLITE_OK);
+
+    // NULL deleted_ids row must throw
+    rc = sqlite3_exec(
+        db, "INSERT OR REPLACE INTO delmeta_hnsw_meta (key, value) VALUES ('deleted_ids', NULL)",
+        nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+    assert(throws_runtime_error([&] {
+        SqliteErrGuard e;
+        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "delmeta", e.out());
+    }));
+
+    // Empty BLOB deleted_ids row must throw
+    rc = sqlite3_exec(
+        db, "INSERT OR REPLACE INTO delmeta_hnsw_meta (key, value) VALUES ('deleted_ids', x'')",
+        nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+    assert(throws_runtime_error([&] {
+        SqliteErrGuard e;
+        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "delmeta", e.out());
+    }));
+
+    // Non-BLOB (TEXT) deleted_ids row must throw
+    rc = sqlite3_exec(
+        db,
+        "INSERT OR REPLACE INTO delmeta_hnsw_meta (key, value) VALUES ('deleted_ids', 'not-a-blob')",
+        nullptr, nullptr, nullptr);
+    assert(rc == SQLITE_OK);
+    assert(throws_runtime_error([&] {
+        SqliteErrGuard e;
+        (void)load_hnsw_index<float, L2Metric<float>>(db, "main", "delmeta", e.out());
+    }));
+
+    sqlite3_close(db);
+    std::cout << "  ✓ NULL/empty/non-BLOB deleted_ids metadata rejected cleanly" << std::endl;
 }
 
 } // namespace
@@ -322,6 +577,10 @@ int main() {
     test_load_index_corrupt_shadow_rows();
     test_load_index_dangling_edges();
     test_entry_point_blob_corruption();
+    test_mixed_dim_and_oob_entry_layer();
+    test_invalid_config_parameters();
+    test_overwrite_after_compaction_and_savepoint_nesting();
+    test_deleted_ids_null_or_empty_rejected();
 
     std::cout << "=== All persistence fuzz tests passed ===" << std::endl;
     return 0;

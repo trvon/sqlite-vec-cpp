@@ -123,6 +123,46 @@ jobs:
         run: meson test -C build_avx
 
   # =============================================================================
+  # Linux ASAN + UBSAN
+  # =============================================================================
+  asan-ubsan-linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            meson \
+            ninja-build \
+            pkg-config \
+            libsqlite3-dev
+
+      - name: Configure (ASAN + UBSAN, no SIMD)
+        run: |
+          CC=clang CXX=clang++ meson setup build_asan \
+            -Dbuildtype=debugoptimized \
+            -Db_sanitize=address,undefined \
+            -Denable_simd_avx=false \
+            -Denable_simd_neon=false
+
+      - name: Build
+        run: meson compile -C build_asan
+
+      - name: Test
+        run: meson test -C build_asan --print-errorlogs --verbose
+
+      - name: Upload asan/ubsan test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-ubsan-test-logs
+          path: build_asan/meson-logs/testlog.txt
+
+  # =============================================================================
   # Linux TSAN
   # =============================================================================
   tsan-linux:

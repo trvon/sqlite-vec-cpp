@@ -43,9 +43,14 @@ coverage
 
 # Build directories
 build/
+build*/
 builddir/
 _build/
 cmake-build-*/
+
+# Agent / tooling caches
+.room/
+.pi/
 
 # Meson / CMake generated files
 CMakeCache.txt
