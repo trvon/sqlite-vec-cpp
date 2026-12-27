@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -53,15 +54,87 @@ public:
 #define SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS
 #endif
 
-/// Shared mutex with writer priority.
+/// Shared mutex with writer priority and same-thread shared-lock re-entrancy.
 /// glibc's pthread rwlock prefers readers by default, so sustained shared-lock
 /// traffic (e.g. search threads in a tight loop) starves unique-lock waiters
 /// (insert/remove) indefinitely on Linux. New readers back off while a writer
 /// is waiting, bounding writer wait to the in-flight reader critical sections.
+/// Active readers on the same thread may re-enter lock_shared() without
+/// deadlocking against a waiting writer (e.g. filter callbacks performing a
+/// nested search on the same index).
 /// Satisfies the SharedMutex named requirements (drop-in for std::shared_mutex).
 class SQLITE_VEC_CAPABILITY("mutex") WriterPrioritySharedMutex {
     std::shared_mutex mutex_;
     std::atomic<uint32_t> writers_waiting_{0};
+
+    struct SharedHoldEntry {
+        const WriterPrioritySharedMutex* ptr = nullptr;
+        uint32_t depth = 0;
+    };
+
+    struct ThreadSharedHolds {
+        static constexpr size_t kInlineSlots = 8;
+        std::array<SharedHoldEntry, kInlineSlots> inline_slots{};
+        size_t inline_count = 0;
+        std::vector<SharedHoldEntry> overflow;
+
+        uint32_t* find(const WriterPrioritySharedMutex* p) noexcept {
+            for (size_t i = 0; i < inline_count; ++i) {
+                if (inline_slots[i].ptr == p) {
+                    return &inline_slots[i].depth;
+                }
+            }
+            for (auto& e : overflow) {
+                if (e.ptr == p) {
+                    return &e.depth;
+                }
+            }
+            return nullptr;
+        }
+
+        void reserve_one() {
+            if (inline_count >= kInlineSlots && overflow.size() == overflow.capacity()) {
+                overflow.reserve(overflow.empty() ? 8 : overflow.capacity() * 2);
+            }
+        }
+
+        void push_new(const WriterPrioritySharedMutex* p) {
+            if (inline_count < kInlineSlots) {
+                inline_slots[inline_count++] = {p, 1};
+            } else {
+                overflow.push_back({p, 1});
+            }
+        }
+
+        bool decrement_and_should_unlock(const WriterPrioritySharedMutex* p) noexcept {
+            for (size_t i = 0; i < inline_count; ++i) {
+                if (inline_slots[i].ptr == p) {
+                    if (--inline_slots[i].depth == 0) {
+                        inline_slots[i] = inline_slots[--inline_count];
+                        inline_slots[inline_count] = {};
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            for (size_t i = 0; i < overflow.size(); ++i) {
+                if (overflow[i].ptr == p) {
+                    if (--overflow[i].depth == 0) {
+                        overflow[i] = overflow.back();
+                        overflow.pop_back();
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    static ThreadSharedHolds& thread_holds() noexcept {
+        static thread_local ThreadSharedHolds holds;
+        return holds;
+    }
 
 public:
     void lock() SQLITE_VEC_ACQUIRE() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
@@ -75,16 +148,47 @@ public:
     void unlock() SQLITE_VEC_RELEASE() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS { mutex_.unlock(); }
 
     void lock_shared() SQLITE_VEC_ACQUIRE_SHARED() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
+        auto& holds = thread_holds();
+        if (uint32_t* depth = holds.find(this); depth != nullptr) {
+            ++(*depth);
+            return;
+        }
+        holds.reserve_one();
         while (writers_waiting_.load(std::memory_order_acquire) != 0) {
             std::this_thread::yield();
         }
         mutex_.lock_shared();
+        try {
+            holds.push_new(this);
+        } catch (...) {
+            mutex_.unlock_shared();
+            throw;
+        }
     }
 
-    bool try_lock_shared() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS { return mutex_.try_lock_shared(); }
+    bool try_lock_shared() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
+        auto& holds = thread_holds();
+        if (uint32_t* depth = holds.find(this); depth != nullptr) {
+            ++(*depth);
+            return true;
+        }
+        holds.reserve_one();
+        if (mutex_.try_lock_shared()) {
+            try {
+                holds.push_new(this);
+            } catch (...) {
+                mutex_.unlock_shared();
+                throw;
+            }
+            return true;
+        }
+        return false;
+    }
 
     void unlock_shared() SQLITE_VEC_RELEASE_SHARED() SQLITE_VEC_NO_THREAD_SAFETY_ANALYSIS {
-        mutex_.unlock_shared();
+        if (thread_holds().decrement_and_should_unlock(this)) {
+            mutex_.unlock_shared();
+        }
     }
 };
 
@@ -443,11 +547,13 @@ public:
 
 /// Reusable thread-confined visited set tracker using a version-based reset pattern.
 /// Avoids expensive unordered_set allocation on every search and resets in O(1).
+/// Uses 16-bit version tags (2 bytes/node, 4x smaller cache footprint than size_t)
+/// with wraparound handling every 65,535 resets.
 /// ThreadLocalVisitedPool owns one tracker per thread, so atomics would add hot-path
 /// synchronization without protecting any shared state.
 class VisitedTracker {
-    std::vector<size_t> visited_version_; // Version when node was last visited
-    size_t current_version_{1};           // Current search version (never 0)
+    std::vector<uint16_t> visited_version_; // Version when node was last visited (2 B/node)
+    uint16_t current_version_{1};           // Current search version (never 0)
     size_t capacity_{0};
 
 public:
@@ -458,24 +564,31 @@ public:
         if (new_capacity > capacity_) {
             // Grow by at least 2x to reduce reallocations
             new_capacity = std::max(new_capacity, capacity_ * 2);
-            visited_version_.resize(new_capacity, 0);
+            visited_version_.resize(new_capacity, uint16_t{0});
             capacity_ = new_capacity;
         }
     }
 
     /// Reset for new search - O(1) by incrementing version
     void reset() {
-        const size_t next_version = ++current_version_;
-        // Handle version overflow when size_t wraps.
-        if (next_version == 0) {
-            // Reset all versions and start fresh
-            std::fill(visited_version_.begin(), visited_version_.end(), 0);
+        ++current_version_;
+        // Handle uint16_t version wraparound (every 65,535 resets).
+        if (current_version_ == 0) {
+            std::fill(visited_version_.begin(), visited_version_.end(), uint16_t{0});
             current_version_ = 1;
         }
     }
 
+    /// Ensure capacity and reset for new search
+    void reset(size_t min_capacity) {
+        if (min_capacity > capacity_) {
+            resize(min_capacity);
+        }
+        reset();
+    }
+
     /// Check if node was visited in current search
-    [[nodiscard]] bool is_visited(size_t node_id) const {
+    [[nodiscard]] bool is_visited(size_t node_id) const noexcept {
         return node_id < capacity_ && visited_version_[node_id] == current_version_;
     }
 
@@ -492,7 +605,43 @@ public:
         return true; // First visit
     }
 
-    [[nodiscard]] size_t capacity() const { return capacity_; }
+    [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+};
+
+/// Reusable binary heap backed by a std::vector to avoid per-query heap allocations.
+template <typename T, typename Compare> class ResettableHeap {
+    std::vector<T> data_;
+    Compare comp_{};
+
+public:
+    void clear() noexcept { data_.clear(); }
+
+    void reserve(size_t n) {
+        if (data_.capacity() < n) {
+            data_.reserve(n);
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return data_.empty(); }
+    [[nodiscard]] size_t size() const noexcept { return data_.size(); }
+    [[nodiscard]] const T& top() const noexcept { return data_.front(); }
+
+    template <typename... Args> void emplace(Args&&... args) {
+        data_.emplace_back(std::forward<Args>(args)...);
+        std::push_heap(data_.begin(), data_.end(), comp_);
+    }
+
+    void push(const T& value) {
+        data_.push_back(value);
+        std::push_heap(data_.begin(), data_.end(), comp_);
+    }
+
+    void pop() {
+        std::pop_heap(data_.begin(), data_.end(), comp_);
+        data_.pop_back();
+    }
+
+    [[nodiscard]] const std::vector<T>& container() const noexcept { return data_; }
 };
 
 /// Thread-local visited tracker pool
@@ -514,6 +663,54 @@ public:
         tracker.reset();
         return tracker;
     }
+};
+
+/// RAII guard for thread-local VisitedTracker with re-entrancy fallback.
+/// Uses a thread-local fast path when not already in use on the current thread,
+/// and falls back to a local VisitedTracker for nested searches (e.g., a filter
+/// callback that invokes another search on the same thread).
+class ScopedVisitedTracker {
+    struct Slot {
+        VisitedTracker tracker{4096};
+        bool in_use = false;
+    };
+
+    static Slot& tls_slot() {
+        // Function-local TLS avoids duplicate TLS init symbols on MinGW multi-TU builds.
+        static thread_local Slot slot{};
+        return slot;
+    }
+
+    Slot* tl_slot_ = nullptr;
+    VisitedTracker* tracker_ = nullptr;
+    VisitedTracker fallback_{0};
+
+public:
+    explicit ScopedVisitedTracker(size_t min_capacity = 0) {
+        auto& tl = tls_slot();
+        if (!tl.in_use) {
+            // Grow/reset before marking in_use so an allocation exception
+            // cannot leave tl.in_use permanently true.
+            tl.tracker.reset(min_capacity);
+            tl.in_use = true;
+            tl_slot_ = &tl;
+            tracker_ = &tl.tracker;
+        } else {
+            fallback_.reset(min_capacity);
+            tracker_ = &fallback_;
+        }
+    }
+
+    ~ScopedVisitedTracker() {
+        if (tl_slot_) {
+            tl_slot_->in_use = false;
+        }
+    }
+
+    ScopedVisitedTracker(const ScopedVisitedTracker&) = delete;
+    ScopedVisitedTracker& operator=(const ScopedVisitedTracker&) = delete;
+
+    [[nodiscard]] VisitedTracker& get() noexcept { return *tracker_; }
 };
 
 } // namespace sqlite_vec_cpp::index

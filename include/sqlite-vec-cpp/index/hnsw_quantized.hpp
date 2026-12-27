@@ -20,7 +20,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <span>
+#include <variant>
 #include <vector>
 
 #include "../quantization/store.hpp"
@@ -105,27 +107,45 @@ public:
         return search_with_filter(query, k, ef_search, nullptr, stats);
     }
 
-    /// Two-stage search with pre-filtering
-    std::vector<std::pair<size_t, float>> search_with_filter(std::span<const float> query, size_t k,
-                                                             size_t ef_search,
-                                                             const FilterFn& filter,
-                                                             SearchStats* stats = nullptr) const {
+    /// Two-stage search with pre-filtering and optional preferred entry points
+    std::vector<std::pair<size_t, float>>
+    search_with_filter(std::span<const float> query, size_t k, size_t ef_search,
+                       const FilterFn& filter, SearchStats* stats = nullptr,
+                       std::span<const size_t> preferred_entries = {}) const {
         // If no quantization built or index was mutated since build, fall back to base index
         if (config_.quantization == QuantizationType::None || !has_quantization() || is_stale()) {
+            if (!preferred_entries.empty()) {
+                return base_index_.search_read_mostly_with_filter_from_entries(
+                    query, k, ef_search, filter, preferred_entries, stats);
+            }
             return filter ? base_index_.search_with_filter(query, k, ef_search, filter, stats)
                           : base_index_.search(query, k, ef_search, stats);
         }
 
         switch (config_.quantization) {
             case QuantizationType::LVQ8:
-                return search_with_store(lvq8_store_, query, k, ef_search, filter, stats);
+                return search_with_store(lvq8_store_, query, k, ef_search, filter, stats,
+                                         preferred_entries);
             case QuantizationType::LVQ4:
-                return search_with_store(lvq4_store_, query, k, ef_search, filter, stats);
+                return search_with_store(lvq4_store_, query, k, ef_search, filter, stats,
+                                         preferred_entries);
             case QuantizationType::RaBitQ:
-                return search_rabitq(query, k, ef_search, filter, stats);
+                return search_rabitq(query, k, ef_search, filter, stats, preferred_entries);
             default:
+                if (!preferred_entries.empty()) {
+                    return base_index_.search_read_mostly_with_filter_from_entries(
+                        query, k, ef_search, filter, preferred_entries, stats);
+                }
                 return base_index_.search(query, k, ef_search, stats);
         }
+    }
+
+    /// Two-stage search with pre-filtering and preferred entry points
+    std::vector<std::pair<size_t, float>>
+    search_with_filter(std::span<const float> query, size_t k, size_t ef_search,
+                       const FilterFn& filter, std::span<const size_t> preferred_entries,
+                       SearchStats* stats = nullptr) const {
+        return search_with_filter(query, k, ef_search, filter, stats, preferred_entries);
     }
 
     /// Check if quantization data is available
@@ -175,6 +195,56 @@ public:
 
     [[nodiscard]] const quantization::RaBitQStore& rabitq_store() const { return rabitq_store_; }
 
+    /// Unified prepared query state across quantization backends
+    using PreparedQuery = std::variant<std::monostate, quantization::LVQ8Store::PreparedQuery,
+                                       quantization::LVQ4Store::PreparedQuery,
+                                       quantization::RaBitQStore::PreparedQuery>;
+
+    /// Prepare a query for the active quantization store
+    [[nodiscard]] PreparedQuery prepare_query(std::span<const float> query) const {
+        switch (config_.quantization) {
+            case QuantizationType::LVQ8:
+                return lvq8_store_.prepare_query(query);
+            case QuantizationType::LVQ4:
+                return lvq4_store_.prepare_query(query);
+            case QuantizationType::RaBitQ:
+                return rabitq_store_.prepare_query(query);
+            case QuantizationType::None:
+                return std::monostate{};
+        }
+        return std::monostate{};
+    }
+
+    /// Batch-4 squared L2 distance forwarding to the active store
+    void distance_batch4(const PreparedQuery& pq, size_t id0, size_t id1, size_t id2, size_t id3,
+                         float out[4]) const {
+        if (const auto* q8 = std::get_if<quantization::LVQ8Store::PreparedQuery>(&pq)) {
+            lvq8_store_.distance_batch4(*q8, id0, id1, id2, id3, out);
+        } else if (const auto* q4 = std::get_if<quantization::LVQ4Store::PreparedQuery>(&pq)) {
+            lvq4_store_.distance_batch4(*q4, id0, id1, id2, id3, out);
+        } else if (const auto* qr = std::get_if<quantization::RaBitQStore::PreparedQuery>(&pq)) {
+            rabitq_store_.distance_batch4(*qr, id0, id1, id2, id3, out);
+        } else {
+            out[0] = out[1] = out[2] = out[3] = std::numeric_limits<float>::infinity();
+        }
+    }
+
+    /// Direct typed batch-4 overloads for zero-overhead dispatch
+    void distance_batch4(const quantization::LVQ8Store::PreparedQuery& pq, size_t id0, size_t id1,
+                         size_t id2, size_t id3, float out[4]) const noexcept {
+        lvq8_store_.distance_batch4(pq, id0, id1, id2, id3, out);
+    }
+
+    void distance_batch4(const quantization::LVQ4Store::PreparedQuery& pq, size_t id0, size_t id1,
+                         size_t id2, size_t id3, float out[4]) const {
+        lvq4_store_.distance_batch4(pq, id0, id1, id2, id3, out);
+    }
+
+    void distance_batch4(const quantization::RaBitQStore::PreparedQuery& pq, size_t id0, size_t id1,
+                         size_t id2, size_t id3, float out[4]) const {
+        rabitq_store_.distance_batch4(pq, id0, id1, id2, id3, out);
+    }
+
     void clear_quantization() {
         lvq8_store_ = {};
         lvq4_store_ = {};
@@ -214,38 +284,97 @@ private:
     quantization::LVQ4Store lvq4_store_;
     quantization::RaBitQStore rabitq_store_;
 
+    /// Re-entrancy-safe PreparedQuery checkout: reuses a thread-local buffer on the
+    /// common non-nested path and falls back to a stack-owned instance if a filter
+    /// callback or nested query re-enters search on the same thread.
+    template <typename Q> class ScopedQueryState {
+    public:
+        ScopedQueryState() noexcept {
+            auto& slot = tls_slot();
+            if (!slot.in_use) {
+                slot.in_use = true;
+                active_ = &slot.state;
+                owns_tls_ = true;
+            } else {
+                active_ = &fallback_;
+                owns_tls_ = false;
+            }
+        }
+
+        ~ScopedQueryState() noexcept {
+            if (owns_tls_) {
+                tls_slot().in_use = false;
+            }
+        }
+
+        ScopedQueryState(const ScopedQueryState&) = delete;
+        ScopedQueryState& operator=(const ScopedQueryState&) = delete;
+
+        [[nodiscard]] Q& get() noexcept { return *active_; }
+        [[nodiscard]] const Q& get() const noexcept { return *active_; }
+
+    private:
+        struct Slot {
+            Q state;
+            bool in_use = false;
+        };
+
+        static Slot& tls_slot() noexcept {
+            thread_local Slot slot;
+            return slot;
+        }
+
+        Q fallback_{};
+        Q* active_ = nullptr;
+        bool owns_tls_ = false;
+    };
+
+    /// Callable adapter supporting both single-vector and batch-4 quantized scoring.
+    template <typename StoreT> struct StoreDistAdapter {
+        const StoreT& store;
+        const typename StoreT::PreparedQuery& pq;
+
+        [[nodiscard]] float operator()(std::span<const float> /*q*/, size_t dense_id) const {
+            return store.distance(pq, dense_id);
+        }
+
+        void batch4(size_t id0, size_t id1, size_t id2, size_t id3, float out[4]) const {
+            store.distance_batch4(pq, id0, id1, id2, id3, out);
+        }
+    };
+
     /// Search using an LVQ store (LVQ-8 or LVQ-4)
-    /// Pre-centers the query once (when mean-centered) and uses squared distances during beam search.
+    /// Reuses thread_local PreparedQuery via ScopedQueryState to avoid per-query heap allocations
+    /// while remaining safe under re-entrant filter callbacks.
     template <typename StoreT>
     std::vector<std::pair<size_t, float>>
     search_with_store(const StoreT& store, std::span<const float> query, size_t k, size_t ef_search,
-                      const FilterFn& filter, SearchStats* stats = nullptr) const {
-        auto query_state = store.prepare_query(query);
-        auto approx_dist = [&store, &query_state](std::span<const float> /*q*/,
-                                                  size_t dense_id) -> float {
-            return store.l2_distance_squared(query_state, dense_id);
-        };
+                      const FilterFn& filter, SearchStats* stats = nullptr,
+                      std::span<const size_t> preferred_entries = {}) const {
+        ScopedQueryState<typename StoreT::PreparedQuery> query_state;
+        store.prepare_query(query, query_state.get());
+        StoreDistAdapter<StoreT> approx_dist{store, query_state.get()};
         auto prefetch_fn = [&store](size_t dense_id) { store.prefetch(dense_id); };
 
         return base_index_.search_quantized_rerank(query, k, ef_search, config_.rerank_factor,
-                                                   approx_dist, prefetch_fn, filter, stats);
+                                                   approx_dist, prefetch_fn, filter, stats,
+                                                   preferred_entries);
     }
 
-    /// Search using RaBitQ (needs precomputed query state; uses squared distance in beam search)
-    std::vector<std::pair<size_t, float>> search_rabitq(std::span<const float> query, size_t k,
-                                                        size_t ef_search,
-                                                        const FilterFn& filter,
-                                                        SearchStats* stats = nullptr) const {
-        auto query_state = rabitq_store_.prepare_query(query);
-
-        auto approx_dist = [this, &query_state](std::span<const float> /*q*/,
-                                                size_t dense_id) -> float {
-            return rabitq_store_.l2_distance_squared(query_state, dense_id);
-        };
+    /// Search using RaBitQ (reuses thread_local PreparedQuery via ScopedQueryState;
+    /// uses squared distance in beam search)
+    std::vector<std::pair<size_t, float>>
+    search_rabitq(std::span<const float> query, size_t k, size_t ef_search, const FilterFn& filter,
+                  SearchStats* stats = nullptr,
+                  std::span<const size_t> preferred_entries = {}) const {
+        ScopedQueryState<quantization::RaBitQStore::PreparedQuery> query_state;
+        rabitq_store_.prepare_query(query, query_state.get());
+        StoreDistAdapter<quantization::RaBitQStore> approx_dist{rabitq_store_, query_state.get()};
         auto prefetch_fn = [this](size_t dense_id) { rabitq_store_.prefetch(dense_id); };
 
         return base_index_.search_quantized_rerank(query, k, ef_search, config_.rerank_factor,
-                                                   approx_dist, prefetch_fn, filter, stats);
+                                                   approx_dist, prefetch_fn, filter, stats,
+                                                   preferred_entries);
     }
 };
 

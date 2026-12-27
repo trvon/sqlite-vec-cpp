@@ -109,37 +109,438 @@ inline float l2_distance_float_neon(std::span<const float> a, std::span<const fl
     return std::sqrt(l2_squared_distance_float_neon(a, b));
 }
 
-/// NEON-optimized L2 distance for int8 vectors
-/// Requires: NEON support, size > 7
-inline float l2_distance_int8_neon(std::span<const std::int8_t> a, std::span<const std::int8_t> b) {
+/// NEON-optimized L2 squared distance for int8 vectors (baseline NEON, no DotProd required)
+/// Processes 16 int8s at a time using widening subtract (s8 -> s16) and widening
+/// multiply-accumulate (s16 * s16 -> s32) since |diff| <= 255 and diff^2 <= 65025
+/// overflows signed int16.
+inline float l2_squared_distance_int8_neon(std::span<const std::int8_t> a,
+                                            std::span<const std::int8_t> b) noexcept {
+    constexpr std::size_t kChunk = 16384; // 16384 * 255^2 = 1.065e9 < INT32_MAX
     const std::size_t size = a.size();
-    int32x4_t acc = vdupq_n_s32(0);
+    std::int64_t sum_scalar = 0;
     std::size_t i = 0;
 
-    // Process 8 int8s at a time using widening subtract (s8 -> s16) and widening
-    // multiply-accumulate (s16 * s16 -> s32) since |diff| <= 255 and diff^2 <= 65025
-    // overflows signed int16.
-    while (i + 7 < size) {
-        int8x8_t v1 = vld1_s8(&a[i]);
-        int8x8_t v2 = vld1_s8(&b[i]);
+    while (i < size) {
+        const std::size_t chunk_end = (size - i < kChunk) ? size : (i + kChunk);
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
 
-        int16x8_t diff = vsubl_s8(v1, v2);
-        acc = vmlal_s16(acc, vget_low_s16(diff), vget_low_s16(diff));
-        acc = vmlal_s16(acc, vget_high_s16(diff), vget_high_s16(diff));
+        while (i + 15 < chunk_end) {
+            const int8x16_t v1 = vld1q_s8(&a[i]);
+            const int8x16_t v2 = vld1q_s8(&b[i]);
 
-        i += 8;
+            const int16x8_t diff_lo = vsubl_s8(vget_low_s8(v1), vget_low_s8(v2));
+            const int16x8_t diff_hi = vsubl_s8(vget_high_s8(v1), vget_high_s8(v2));
+
+            acc0 = vmlal_s16(acc0, vget_low_s16(diff_lo), vget_low_s16(diff_lo));
+            acc0 = vmlal_s16(acc0, vget_high_s16(diff_lo), vget_high_s16(diff_lo));
+            acc1 = vmlal_s16(acc1, vget_low_s16(diff_hi), vget_low_s16(diff_hi));
+            acc1 = vmlal_s16(acc1, vget_high_s16(diff_hi), vget_high_s16(diff_hi));
+            i += 16;
+        }
+
+        if (i + 7 < chunk_end) {
+            const int8x8_t v1 = vld1_s8(&a[i]);
+            const int8x8_t v2 = vld1_s8(&b[i]);
+            const int16x8_t diff = vsubl_s8(v1, v2);
+            acc0 = vmlal_s16(acc0, vget_low_s16(diff), vget_low_s16(diff));
+            acc0 = vmlal_s16(acc0, vget_high_s16(diff), vget_high_s16(diff));
+            i += 8;
+        }
+
+        sum_scalar += static_cast<std::int64_t>(vaddvq_s32(vaddq_s32(acc0, acc1)));
+        if (chunk_end == size) {
+            break;
+        }
     }
 
-    std::int64_t sum_scalar = static_cast<std::int64_t>(vaddvq_s32(acc));
-
-    // Handle remaining elements
     while (i < size) {
-        std::int32_t diff = static_cast<std::int32_t>(a[i]) - static_cast<std::int32_t>(b[i]);
-        sum_scalar += diff * diff;
+        const std::int32_t diff = static_cast<std::int32_t>(a[i]) - static_cast<std::int32_t>(b[i]);
+        sum_scalar += static_cast<std::int64_t>(diff) * diff;
         ++i;
     }
 
-    return std::sqrt(static_cast<float>(sum_scalar));
+    return static_cast<float>(sum_scalar);
+}
+
+/// NEON-optimized L2 distance for int8 vectors
+/// Requires: NEON support, size >= 8
+inline float l2_distance_int8_neon(std::span<const std::int8_t> a, std::span<const std::int8_t> b) {
+    return std::sqrt(l2_squared_distance_int8_neon(a, b));
+}
+
+/// NEON-optimized 4-vector L2 squared distance for float vectors
+/// Loads query once per 4 floats and computes squared L2 against 4 candidates in parallel.
+inline void l2_squared_distance_4x_float_neon(const float* q, const float* d0, const float* d1,
+                                              const float* d2, const float* d3, std::size_t dim,
+                                              float out[4]) noexcept {
+    float32x4_t sum0 = vdupq_n_f32(0.0f);
+    float32x4_t sum1 = vdupq_n_f32(0.0f);
+    float32x4_t sum2 = vdupq_n_f32(0.0f);
+    float32x4_t sum3 = vdupq_n_f32(0.0f);
+
+    std::size_t i = 0;
+    for (; i + 4 <= dim; i += 4) {
+        const float32x4_t vq = vld1q_f32(q + i);
+        const float32x4_t diff0 = vsubq_f32(vq, vld1q_f32(d0 + i));
+        const float32x4_t diff1 = vsubq_f32(vq, vld1q_f32(d1 + i));
+        const float32x4_t diff2 = vsubq_f32(vq, vld1q_f32(d2 + i));
+        const float32x4_t diff3 = vsubq_f32(vq, vld1q_f32(d3 + i));
+        sum0 = vfmaq_f32(sum0, diff0, diff0);
+        sum1 = vfmaq_f32(sum1, diff1, diff1);
+        sum2 = vfmaq_f32(sum2, diff2, diff2);
+        sum3 = vfmaq_f32(sum3, diff3, diff3);
+    }
+
+    float s0 = vaddvq_f32(sum0);
+    float s1 = vaddvq_f32(sum1);
+    float s2 = vaddvq_f32(sum2);
+    float s3 = vaddvq_f32(sum3);
+
+    for (; i < dim; ++i) {
+        const float qi = q[i];
+        const float diff0 = qi - d0[i];
+        const float diff1 = qi - d1[i];
+        const float diff2 = qi - d2[i];
+        const float diff3 = qi - d3[i];
+        s0 += diff0 * diff0;
+        s1 += diff1 * diff1;
+        s2 += diff2 * diff2;
+        s3 += diff3 * diff3;
+    }
+
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+}
+
+/// NEON-optimized 4-vector inner product distance (1 - dot) for float vectors
+/// Loads query once per 8 floats (2 accumulators per candidate) and computes 1 - dot(q, d_k).
+inline void inner_product_4x_float_neon(const float* q, const float* d0, const float* d1,
+                                        const float* d2, const float* d3, std::size_t dim,
+                                        float out[4]) noexcept {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f);
+
+    std::size_t i = 0;
+    for (; i + 8 <= dim; i += 8) {
+        const float32x4_t q0 = vld1q_f32(q + i);
+        const float32x4_t q1 = vld1q_f32(q + i + 4);
+        c00 = vfmaq_f32(c00, q0, vld1q_f32(d0 + i));
+        c01 = vfmaq_f32(c01, q1, vld1q_f32(d0 + i + 4));
+        c10 = vfmaq_f32(c10, q0, vld1q_f32(d1 + i));
+        c11 = vfmaq_f32(c11, q1, vld1q_f32(d1 + i + 4));
+        c20 = vfmaq_f32(c20, q0, vld1q_f32(d2 + i));
+        c21 = vfmaq_f32(c21, q1, vld1q_f32(d2 + i + 4));
+        c30 = vfmaq_f32(c30, q0, vld1q_f32(d3 + i));
+        c31 = vfmaq_f32(c31, q1, vld1q_f32(d3 + i + 4));
+    }
+    if (i + 4 <= dim) {
+        const float32x4_t q0 = vld1q_f32(q + i);
+        c00 = vfmaq_f32(c00, q0, vld1q_f32(d0 + i));
+        c10 = vfmaq_f32(c10, q0, vld1q_f32(d1 + i));
+        c20 = vfmaq_f32(c20, q0, vld1q_f32(d2 + i));
+        c30 = vfmaq_f32(c30, q0, vld1q_f32(d3 + i));
+        i += 4;
+    }
+
+    float s0 = vaddvq_f32(vaddq_f32(c00, c01));
+    float s1 = vaddvq_f32(vaddq_f32(c10, c11));
+    float s2 = vaddvq_f32(vaddq_f32(c20, c21));
+    float s3 = vaddvq_f32(vaddq_f32(c30, c31));
+
+    for (; i < dim; ++i) {
+        const float qi = q[i];
+        s0 += qi * d0[i];
+        s1 += qi * d1[i];
+        s2 += qi * d2[i];
+        s3 += qi * d3[i];
+    }
+
+    out[0] = 1.0f - s0;
+    out[1] = 1.0f - s1;
+    out[2] = 1.0f - s2;
+    out[3] = 1.0f - s3;
+}
+
+/// NEON-optimized exact int8 dot product (SDOT when available, baseline vmull_s8/vpadalq_s16 otherwise)
+inline std::int64_t dot_i8_neon(const std::int8_t* a, const std::int8_t* b,
+                                std::size_t n) noexcept {
+    if (a == nullptr || b == nullptr || n == 0) {
+        return 0;
+    }
+    constexpr std::size_t kChunk = 65536; // 65536 * 128^2 = 1.073e9 < INT32_MAX
+    std::int64_t sum = 0;
+    std::size_t i = 0;
+    while (i < n) {
+        const std::size_t chunk_end = (n - i < kChunk) ? n : (i + kChunk);
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+#if defined(__ARM_FEATURE_DOTPROD) || defined(SQLITE_VEC_ENABLE_DOTPROD)
+        for (; i + 32 <= chunk_end; i += 32) {
+            acc0 = vdotq_s32(acc0, vld1q_s8(a + i), vld1q_s8(b + i));
+            acc1 = vdotq_s32(acc1, vld1q_s8(a + i + 16), vld1q_s8(b + i + 16));
+        }
+        if (i + 16 <= chunk_end) {
+            acc0 = vdotq_s32(acc0, vld1q_s8(a + i), vld1q_s8(b + i));
+            i += 16;
+        }
+#else
+        for (; i + 16 <= chunk_end; i += 16) {
+            const int8x16_t va = vld1q_s8(a + i);
+            const int8x16_t vb = vld1q_s8(b + i);
+            const int16x8_t prod_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+            const int16x8_t prod_hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+            acc0 = vpadalq_s16(acc0, prod_lo);
+            acc1 = vpadalq_s16(acc1, prod_hi);
+        }
+        if (i + 8 <= chunk_end) {
+            const int16x8_t prod = vmull_s8(vld1_s8(a + i), vld1_s8(b + i));
+            acc0 = vpadalq_s16(acc0, prod);
+            i += 8;
+        }
+#endif
+        sum += static_cast<std::int64_t>(vaddvq_s32(vaddq_s32(acc0, acc1)));
+        if (chunk_end == n) {
+            break;
+        }
+    }
+    for (; i < n; ++i) {
+        sum += static_cast<std::int64_t>(a[i]) * static_cast<std::int64_t>(b[i]);
+    }
+    return sum;
+}
+
+/// NEON-optimized 4-vector exact int8 dot product (SDOT when available, baseline vmull_s8/vpadalq_s16 otherwise)
+inline void dot4_i8_neon(const std::int8_t* q, const std::int8_t* d0, const std::int8_t* d1,
+                         const std::int8_t* d2, const std::int8_t* d3, std::size_t n,
+                         std::int64_t out[4]) noexcept {
+    if (out == nullptr) {
+        return;
+    }
+    if (q == nullptr || d0 == nullptr || d1 == nullptr || d2 == nullptr || d3 == nullptr ||
+        n == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        return;
+    }
+    constexpr std::size_t kChunk = 65536; // 65536 * 128^2 = 1.073e9 < INT32_MAX
+    std::int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    std::size_t i = 0;
+    while (i < n) {
+        const std::size_t chunk_end = (n - i < kChunk) ? n : (i + kChunk);
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        int32x4_t acc2 = vdupq_n_s32(0);
+        int32x4_t acc3 = vdupq_n_s32(0);
+#if defined(__ARM_FEATURE_DOTPROD) || defined(SQLITE_VEC_ENABLE_DOTPROD)
+        for (; i + 16 <= chunk_end; i += 16) {
+            const int8x16_t vq = vld1q_s8(q + i);
+            acc0 = vdotq_s32(acc0, vq, vld1q_s8(d0 + i));
+            acc1 = vdotq_s32(acc1, vq, vld1q_s8(d1 + i));
+            acc2 = vdotq_s32(acc2, vq, vld1q_s8(d2 + i));
+            acc3 = vdotq_s32(acc3, vq, vld1q_s8(d3 + i));
+        }
+#else
+        for (; i + 16 <= chunk_end; i += 16) {
+            const int8x16_t vq = vld1q_s8(q + i);
+            const int8x8_t vq_lo = vget_low_s8(vq);
+            const int8x8_t vq_hi = vget_high_s8(vq);
+            {
+                const int8x16_t vd = vld1q_s8(d0 + i);
+                acc0 = vpadalq_s16(acc0, vmull_s8(vq_lo, vget_low_s8(vd)));
+                acc0 = vpadalq_s16(acc0, vmull_s8(vq_hi, vget_high_s8(vd)));
+            }
+            {
+                const int8x16_t vd = vld1q_s8(d1 + i);
+                acc1 = vpadalq_s16(acc1, vmull_s8(vq_lo, vget_low_s8(vd)));
+                acc1 = vpadalq_s16(acc1, vmull_s8(vq_hi, vget_high_s8(vd)));
+            }
+            {
+                const int8x16_t vd = vld1q_s8(d2 + i);
+                acc2 = vpadalq_s16(acc2, vmull_s8(vq_lo, vget_low_s8(vd)));
+                acc2 = vpadalq_s16(acc2, vmull_s8(vq_hi, vget_high_s8(vd)));
+            }
+            {
+                const int8x16_t vd = vld1q_s8(d3 + i);
+                acc3 = vpadalq_s16(acc3, vmull_s8(vq_lo, vget_low_s8(vd)));
+                acc3 = vpadalq_s16(acc3, vmull_s8(vq_hi, vget_high_s8(vd)));
+            }
+        }
+        if (i + 8 <= chunk_end) {
+            const int8x8_t vq = vld1_s8(q + i);
+            acc0 = vpadalq_s16(acc0, vmull_s8(vq, vld1_s8(d0 + i)));
+            acc1 = vpadalq_s16(acc1, vmull_s8(vq, vld1_s8(d1 + i)));
+            acc2 = vpadalq_s16(acc2, vmull_s8(vq, vld1_s8(d2 + i)));
+            acc3 = vpadalq_s16(acc3, vmull_s8(vq, vld1_s8(d3 + i)));
+            i += 8;
+        }
+#endif
+        s0 += static_cast<std::int64_t>(vaddvq_s32(acc0));
+        s1 += static_cast<std::int64_t>(vaddvq_s32(acc1));
+        s2 += static_cast<std::int64_t>(vaddvq_s32(acc2));
+        s3 += static_cast<std::int64_t>(vaddvq_s32(acc3));
+        if (chunk_end == n) {
+            break;
+        }
+    }
+    for (; i < n; ++i) {
+        const std::int64_t qi = static_cast<std::int64_t>(q[i]);
+        s0 += qi * static_cast<std::int64_t>(d0[i]);
+        s1 += qi * static_cast<std::int64_t>(d1[i]);
+        s2 += qi * static_cast<std::int64_t>(d2[i]);
+        s3 += qi * static_cast<std::int64_t>(d3[i]);
+    }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+}
+
+/// NEON-optimized 4-vector L2 squared distance for int8 vectors
+inline void l2_squared_distance_4x_int8_neon(const std::int8_t* q, const std::int8_t* d0,
+                                             const std::int8_t* d1, const std::int8_t* d2,
+                                             const std::int8_t* d3, std::size_t dim,
+                                             float out[4]) noexcept {
+    constexpr std::size_t kChunk = 16384; // 16384 * 255^2 = 1.065e9 < INT32_MAX
+    std::int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    std::size_t i = 0;
+#if defined(__ARM_FEATURE_DOTPROD) || defined(SQLITE_VEC_ENABLE_DOTPROD)
+    while (i < dim) {
+        const std::size_t chunk_end = (dim - i < kChunk) ? dim : (i + kChunk);
+        int32x4_t qq = vdupq_n_s32(0);
+        int32x4_t dd0 = vdupq_n_s32(0), dd1 = vdupq_n_s32(0);
+        int32x4_t dd2 = vdupq_n_s32(0), dd3 = vdupq_n_s32(0);
+        int32x4_t qd0 = vdupq_n_s32(0), qd1 = vdupq_n_s32(0);
+        int32x4_t qd2 = vdupq_n_s32(0), qd3 = vdupq_n_s32(0);
+
+        for (; i + 16 <= chunk_end; i += 16) {
+            const int8x16_t vq = vld1q_s8(q + i);
+            const int8x16_t v0 = vld1q_s8(d0 + i);
+            const int8x16_t v1 = vld1q_s8(d1 + i);
+            const int8x16_t v2 = vld1q_s8(d2 + i);
+            const int8x16_t v3 = vld1q_s8(d3 + i);
+            qq = vdotq_s32(qq, vq, vq);
+            dd0 = vdotq_s32(dd0, v0, v0);
+            dd1 = vdotq_s32(dd1, v1, v1);
+            dd2 = vdotq_s32(dd2, v2, v2);
+            dd3 = vdotq_s32(dd3, v3, v3);
+            qd0 = vdotq_s32(qd0, vq, v0);
+            qd1 = vdotq_s32(qd1, vq, v1);
+            qd2 = vdotq_s32(qd2, vq, v2);
+            qd3 = vdotq_s32(qd3, vq, v3);
+        }
+
+        const std::int64_t qq_s = static_cast<std::int64_t>(vaddvq_s32(qq));
+        s0 += qq_s + static_cast<std::int64_t>(vaddvq_s32(dd0)) -
+              2 * static_cast<std::int64_t>(vaddvq_s32(qd0));
+        s1 += qq_s + static_cast<std::int64_t>(vaddvq_s32(dd1)) -
+              2 * static_cast<std::int64_t>(vaddvq_s32(qd1));
+        s2 += qq_s + static_cast<std::int64_t>(vaddvq_s32(dd2)) -
+              2 * static_cast<std::int64_t>(vaddvq_s32(qd2));
+        s3 += qq_s + static_cast<std::int64_t>(vaddvq_s32(dd3)) -
+              2 * static_cast<std::int64_t>(vaddvq_s32(qd3));
+        if (chunk_end == dim) {
+            break;
+        }
+    }
+#else
+    while (i < dim) {
+        const std::size_t chunk_end = (dim - i < kChunk) ? dim : (i + kChunk);
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        int32x4_t acc2 = vdupq_n_s32(0);
+        int32x4_t acc3 = vdupq_n_s32(0);
+
+        for (; i + 16 <= chunk_end; i += 16) {
+            const int8x16_t vq = vld1q_s8(q + i);
+            const int8x8_t vq_lo = vget_low_s8(vq);
+            const int8x8_t vq_hi = vget_high_s8(vq);
+            {
+                const int8x16_t vd = vld1q_s8(d0 + i);
+                const int16x8_t d_lo = vsubl_s8(vq_lo, vget_low_s8(vd));
+                const int16x8_t d_hi = vsubl_s8(vq_hi, vget_high_s8(vd));
+                acc0 = vmlal_s16(acc0, vget_low_s16(d_lo), vget_low_s16(d_lo));
+                acc0 = vmlal_s16(acc0, vget_high_s16(d_lo), vget_high_s16(d_lo));
+                acc0 = vmlal_s16(acc0, vget_low_s16(d_hi), vget_low_s16(d_hi));
+                acc0 = vmlal_s16(acc0, vget_high_s16(d_hi), vget_high_s16(d_hi));
+            }
+            {
+                const int8x16_t vd = vld1q_s8(d1 + i);
+                const int16x8_t d_lo = vsubl_s8(vq_lo, vget_low_s8(vd));
+                const int16x8_t d_hi = vsubl_s8(vq_hi, vget_high_s8(vd));
+                acc1 = vmlal_s16(acc1, vget_low_s16(d_lo), vget_low_s16(d_lo));
+                acc1 = vmlal_s16(acc1, vget_high_s16(d_lo), vget_high_s16(d_lo));
+                acc1 = vmlal_s16(acc1, vget_low_s16(d_hi), vget_low_s16(d_hi));
+                acc1 = vmlal_s16(acc1, vget_high_s16(d_hi), vget_high_s16(d_hi));
+            }
+            {
+                const int8x16_t vd = vld1q_s8(d2 + i);
+                const int16x8_t d_lo = vsubl_s8(vq_lo, vget_low_s8(vd));
+                const int16x8_t d_hi = vsubl_s8(vq_hi, vget_high_s8(vd));
+                acc2 = vmlal_s16(acc2, vget_low_s16(d_lo), vget_low_s16(d_lo));
+                acc2 = vmlal_s16(acc2, vget_high_s16(d_lo), vget_high_s16(d_lo));
+                acc2 = vmlal_s16(acc2, vget_low_s16(d_hi), vget_low_s16(d_hi));
+                acc2 = vmlal_s16(acc2, vget_high_s16(d_hi), vget_high_s16(d_hi));
+            }
+            {
+                const int8x16_t vd = vld1q_s8(d3 + i);
+                const int16x8_t d_lo = vsubl_s8(vq_lo, vget_low_s8(vd));
+                const int16x8_t d_hi = vsubl_s8(vq_hi, vget_high_s8(vd));
+                acc3 = vmlal_s16(acc3, vget_low_s16(d_lo), vget_low_s16(d_lo));
+                acc3 = vmlal_s16(acc3, vget_high_s16(d_lo), vget_high_s16(d_lo));
+                acc3 = vmlal_s16(acc3, vget_low_s16(d_hi), vget_low_s16(d_hi));
+                acc3 = vmlal_s16(acc3, vget_high_s16(d_hi), vget_high_s16(d_hi));
+            }
+        }
+        if (i + 8 <= chunk_end) {
+            const int8x8_t vq = vld1_s8(q + i);
+            const int16x8_t diff0 = vsubl_s8(vq, vld1_s8(d0 + i));
+            const int16x8_t diff1 = vsubl_s8(vq, vld1_s8(d1 + i));
+            const int16x8_t diff2 = vsubl_s8(vq, vld1_s8(d2 + i));
+            const int16x8_t diff3 = vsubl_s8(vq, vld1_s8(d3 + i));
+            acc0 = vmlal_s16(acc0, vget_low_s16(diff0), vget_low_s16(diff0));
+            acc0 = vmlal_s16(acc0, vget_high_s16(diff0), vget_high_s16(diff0));
+            acc1 = vmlal_s16(acc1, vget_low_s16(diff1), vget_low_s16(diff1));
+            acc1 = vmlal_s16(acc1, vget_high_s16(diff1), vget_high_s16(diff1));
+            acc2 = vmlal_s16(acc2, vget_low_s16(diff2), vget_low_s16(diff2));
+            acc2 = vmlal_s16(acc2, vget_high_s16(diff2), vget_high_s16(diff2));
+            acc3 = vmlal_s16(acc3, vget_low_s16(diff3), vget_low_s16(diff3));
+            acc3 = vmlal_s16(acc3, vget_high_s16(diff3), vget_high_s16(diff3));
+            i += 8;
+        }
+
+        s0 += static_cast<std::int64_t>(vaddvq_s32(acc0));
+        s1 += static_cast<std::int64_t>(vaddvq_s32(acc1));
+        s2 += static_cast<std::int64_t>(vaddvq_s32(acc2));
+        s3 += static_cast<std::int64_t>(vaddvq_s32(acc3));
+        if (chunk_end == dim) {
+            break;
+        }
+    }
+#endif
+
+    for (; i < dim; ++i) {
+        const std::int32_t qi = static_cast<std::int32_t>(q[i]);
+        const std::int32_t diff0 = qi - static_cast<std::int32_t>(d0[i]);
+        const std::int32_t diff1 = qi - static_cast<std::int32_t>(d1[i]);
+        const std::int32_t diff2 = qi - static_cast<std::int32_t>(d2[i]);
+        const std::int32_t diff3 = qi - static_cast<std::int32_t>(d3[i]);
+        s0 += static_cast<std::int64_t>(diff0) * diff0;
+        s1 += static_cast<std::int64_t>(diff1) * diff1;
+        s2 += static_cast<std::int64_t>(diff2) * diff2;
+        s3 += static_cast<std::int64_t>(diff3) * diff3;
+    }
+
+    out[0] = static_cast<float>(s0);
+    out[1] = static_cast<float>(s1);
+    out[2] = static_cast<float>(s2);
+    out[3] = static_cast<float>(s3);
 }
 
 /// NEON-optimized L1 distance for int8 vectors
@@ -328,7 +729,7 @@ inline float cosine_distance_float_neon(std::span<const float> a, std::span<cons
 inline float inner_product_int8_neon(std::span<const std::int8_t> a,
                                      std::span<const std::int8_t> b) {
     const std::size_t size = a.size();
-    std::int32_t dot_scalar = 0;
+    std::int64_t dot_scalar = 0;
     std::size_t i = 0;
 
     while (i + 7 < size) {
@@ -341,13 +742,12 @@ inline float inner_product_int8_neon(std::span<const std::int8_t> a,
         int16x8_t prod = vmulq_s16(v1_wide, v2_wide);
         int32x4_t sum = vpaddlq_s16(prod);
 
-        dot_scalar += vgetq_lane_s32(sum, 0) + vgetq_lane_s32(sum, 1) +
-                      vgetq_lane_s32(sum, 2) + vgetq_lane_s32(sum, 3);
+        dot_scalar += static_cast<std::int64_t>(vaddvq_s32(sum));
         i += 8;
     }
 
     while (i < size) {
-        dot_scalar += static_cast<std::int32_t>(a[i]) * static_cast<std::int32_t>(b[i]);
+        dot_scalar += static_cast<std::int64_t>(a[i]) * static_cast<std::int64_t>(b[i]);
         ++i;
     }
 
@@ -360,9 +760,9 @@ inline float inner_product_int8_neon(std::span<const std::int8_t> a,
 inline float cosine_distance_int8_neon(std::span<const std::int8_t> a,
                                        std::span<const std::int8_t> b) {
     const std::size_t size = a.size();
-    std::int32_t dot_scalar = 0;
-    std::int32_t a_mag_scalar = 0;
-    std::int32_t b_mag_scalar = 0;
+    std::int64_t dot_scalar = 0;
+    std::int64_t a_mag_scalar = 0;
+    std::int64_t b_mag_scalar = 0;
     std::size_t i = 0;
 
     while (i + 7 < size) {
@@ -380,18 +780,15 @@ inline float cosine_distance_int8_neon(std::span<const std::int8_t> a,
         int32x4_t a_sum = vpaddlq_s16(a_sq);
         int32x4_t b_sum = vpaddlq_s16(b_sq);
 
-        dot_scalar += vgetq_lane_s32(dot_sum, 0) + vgetq_lane_s32(dot_sum, 1) +
-                      vgetq_lane_s32(dot_sum, 2) + vgetq_lane_s32(dot_sum, 3);
-        a_mag_scalar += vgetq_lane_s32(a_sum, 0) + vgetq_lane_s32(a_sum, 1) +
-                        vgetq_lane_s32(a_sum, 2) + vgetq_lane_s32(a_sum, 3);
-        b_mag_scalar += vgetq_lane_s32(b_sum, 0) + vgetq_lane_s32(b_sum, 1) +
-                        vgetq_lane_s32(b_sum, 2) + vgetq_lane_s32(b_sum, 3);
+        dot_scalar += static_cast<std::int64_t>(vaddvq_s32(dot_sum));
+        a_mag_scalar += static_cast<std::int64_t>(vaddvq_s32(a_sum));
+        b_mag_scalar += static_cast<std::int64_t>(vaddvq_s32(b_sum));
         i += 8;
     }
 
     while (i < size) {
-        std::int32_t ai = static_cast<std::int32_t>(a[i]);
-        std::int32_t bi = static_cast<std::int32_t>(b[i]);
+        const std::int64_t ai = static_cast<std::int64_t>(a[i]);
+        const std::int64_t bi = static_cast<std::int64_t>(b[i]);
         dot_scalar += ai * bi;
         a_mag_scalar += ai * ai;
         b_mag_scalar += bi * bi;
@@ -411,58 +808,115 @@ inline float cosine_distance_int8_neon(std::span<const std::int8_t> a,
 /// Processes 16 int8 values per iteration with fused multiply-accumulate
 /// @param a First int8 vector
 /// @param b Second int8 vector
-/// @return Dot product as int32
-#ifdef __ARM_FEATURE_DOTPROD
-inline std::int32_t dot_product_int8_neon_dotprod(std::span<const std::int8_t> a,
-                                                  std::span<const std::int8_t> b) {
+/// @return Dot product as int64
+#if defined(__ARM_FEATURE_DOTPROD) || defined(SQLITE_VEC_ENABLE_DOTPROD)
+/// NEON-optimized L2 squared distance for int8 vectors using DotProd (vdotq_s32)
+/// Uses exact algebraic identity: sum (a - b)^2 = sum a^2 + sum b^2 - 2 * sum (a * b)
+inline float l2_squared_distance_int8_neon_dotprod(std::span<const std::int8_t> a,
+                                                    std::span<const std::int8_t> b) noexcept {
+    constexpr std::size_t kChunk = 16384; // 16384 * 255^2 = 1.065e9 < INT32_MAX
     const std::size_t size = a.size();
-    const std::size_t qty64 = size >> 6;  // size / 64
-    const std::size_t end64 = qty64 << 6; // Aligned to 64 bytes
-
-    int32x4_t acc0 = vdupq_n_s32(0);
-    int32x4_t acc1 = vdupq_n_s32(0);
-    int32x4_t acc2 = vdupq_n_s32(0);
-    int32x4_t acc3 = vdupq_n_s32(0);
-
+    std::int64_t sum = 0;
     std::size_t i = 0;
 
-    // Process 64 int8s per iteration (4 × 16)
-    while (i < end64) {
-        // Load 16 int8s and compute dot product with vdotq_s32
-        int8x16_t v1_0 = vld1q_s8(&a[i]);
-        int8x16_t v2_0 = vld1q_s8(&b[i]);
-        acc0 = vdotq_s32(acc0, v1_0, v2_0);
+    while (i < size) {
+        const std::size_t chunk_end = (size - i < kChunk) ? size : (i + kChunk);
+        int32x4_t aa0 = vdupq_n_s32(0), aa1 = vdupq_n_s32(0);
+        int32x4_t bb0 = vdupq_n_s32(0), bb1 = vdupq_n_s32(0);
+        int32x4_t ab0 = vdupq_n_s32(0), ab1 = vdupq_n_s32(0);
 
-        int8x16_t v1_1 = vld1q_s8(&a[i + 16]);
-        int8x16_t v2_1 = vld1q_s8(&b[i + 16]);
-        acc1 = vdotq_s32(acc1, v1_1, v2_1);
+        for (; i + 32 <= chunk_end; i += 32) {
+            const int8x16_t va0 = vld1q_s8(&a[i]);
+            const int8x16_t vb0 = vld1q_s8(&b[i]);
+            const int8x16_t va1 = vld1q_s8(&a[i + 16]);
+            const int8x16_t vb1 = vld1q_s8(&b[i + 16]);
+            aa0 = vdotq_s32(aa0, va0, va0);
+            bb0 = vdotq_s32(bb0, vb0, vb0);
+            ab0 = vdotq_s32(ab0, va0, vb0);
+            aa1 = vdotq_s32(aa1, va1, va1);
+            bb1 = vdotq_s32(bb1, vb1, vb1);
+            ab1 = vdotq_s32(ab1, va1, vb1);
+        }
+        if (i + 16 <= chunk_end) {
+            const int8x16_t va = vld1q_s8(&a[i]);
+            const int8x16_t vb = vld1q_s8(&b[i]);
+            aa0 = vdotq_s32(aa0, va, va);
+            bb0 = vdotq_s32(bb0, vb, vb);
+            ab0 = vdotq_s32(ab0, va, vb);
+            i += 16;
+        }
 
-        int8x16_t v1_2 = vld1q_s8(&a[i + 32]);
-        int8x16_t v2_2 = vld1q_s8(&b[i + 32]);
-        acc2 = vdotq_s32(acc2, v1_2, v2_2);
-
-        int8x16_t v1_3 = vld1q_s8(&a[i + 48]);
-        int8x16_t v2_3 = vld1q_s8(&b[i + 48]);
-        acc3 = vdotq_s32(acc3, v1_3, v2_3);
-
-        i += 64;
+        const std::int64_t aa_s = static_cast<std::int64_t>(vaddvq_s32(vaddq_s32(aa0, aa1)));
+        const std::int64_t bb_s = static_cast<std::int64_t>(vaddvq_s32(vaddq_s32(bb0, bb1)));
+        const std::int64_t ab_s = static_cast<std::int64_t>(vaddvq_s32(vaddq_s32(ab0, ab1)));
+        sum += aa_s + bb_s - 2 * ab_s;
+        if (chunk_end == size) {
+            break;
+        }
     }
 
-    // Process remaining 16-element chunks
-    while (i + 15 < size) {
-        int8x16_t v1 = vld1q_s8(&a[i]);
-        int8x16_t v2 = vld1q_s8(&b[i]);
-        acc0 = vdotq_s32(acc0, v1, v2);
-        i += 16;
+    while (i < size) {
+        const std::int32_t diff = static_cast<std::int32_t>(a[i]) - static_cast<std::int32_t>(b[i]);
+        sum += static_cast<std::int64_t>(diff) * diff;
+        ++i;
     }
+    return static_cast<float>(sum);
+}
 
-    // Reduce accumulators
-    int32x4_t acc_total = vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3));
-    std::int32_t sum = vaddvq_s32(acc_total);
+inline std::int64_t dot_product_int8_neon_dotprod(std::span<const std::int8_t> a,
+                                                  std::span<const std::int8_t> b) {
+    constexpr std::size_t kChunk = 65536; // 65536 * 128^2 = 1.073e9 < INT32_MAX
+    const std::size_t size = a.size();
+    std::int64_t sum = 0;
+    std::size_t i = 0;
+
+    while (i < size) {
+        const std::size_t chunk_end = (size - i < kChunk) ? size : (i + kChunk);
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        int32x4_t acc2 = vdupq_n_s32(0);
+        int32x4_t acc3 = vdupq_n_s32(0);
+
+        // Process 64 int8s per iteration (4 × 16)
+        while (i + 64 <= chunk_end) {
+            int8x16_t v1_0 = vld1q_s8(&a[i]);
+            int8x16_t v2_0 = vld1q_s8(&b[i]);
+            acc0 = vdotq_s32(acc0, v1_0, v2_0);
+
+            int8x16_t v1_1 = vld1q_s8(&a[i + 16]);
+            int8x16_t v2_1 = vld1q_s8(&b[i + 16]);
+            acc1 = vdotq_s32(acc1, v1_1, v2_1);
+
+            int8x16_t v1_2 = vld1q_s8(&a[i + 32]);
+            int8x16_t v2_2 = vld1q_s8(&b[i + 32]);
+            acc2 = vdotq_s32(acc2, v1_2, v2_2);
+
+            int8x16_t v1_3 = vld1q_s8(&a[i + 48]);
+            int8x16_t v2_3 = vld1q_s8(&b[i + 48]);
+            acc3 = vdotq_s32(acc3, v1_3, v2_3);
+
+            i += 64;
+        }
+
+        // Process remaining 16-element chunks
+        while (i + 16 <= chunk_end) {
+            int8x16_t v1 = vld1q_s8(&a[i]);
+            int8x16_t v2 = vld1q_s8(&b[i]);
+            acc0 = vdotq_s32(acc0, v1, v2);
+            i += 16;
+        }
+
+        // Reduce accumulators
+        int32x4_t acc_total = vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3));
+        sum += static_cast<std::int64_t>(vaddvq_s32(acc_total));
+        if (chunk_end == size) {
+            break;
+        }
+    }
 
     // Handle remaining elements (scalar)
     while (i < size) {
-        sum += static_cast<std::int32_t>(a[i]) * static_cast<std::int32_t>(b[i]);
+        sum += static_cast<std::int64_t>(a[i]) * static_cast<std::int64_t>(b[i]);
         ++i;
     }
 
@@ -476,38 +930,45 @@ inline std::int32_t dot_product_int8_neon_dotprod(std::span<const std::int8_t> a
 /// @return Cosine distance (1 - cosine_similarity)
 inline float cosine_distance_int8_neon_dotprod(std::span<const std::int8_t> a,
                                                std::span<const std::int8_t> b) {
+    constexpr std::size_t kChunk = 65536; // 65536 * 128^2 = 1.073e9 < INT32_MAX
     const std::size_t size = a.size();
-    const std::size_t qty16 = size >> 4;  // size / 16
-    const std::size_t end16 = qty16 << 4; // Aligned to 16 bytes
-
-    int32x4_t dot_acc = vdupq_n_s32(0);
-    int32x4_t a_mag_acc = vdupq_n_s32(0);
-    int32x4_t b_mag_acc = vdupq_n_s32(0);
-
+    std::int64_t dot = 0;
+    std::int64_t a_mag = 0;
+    std::int64_t b_mag = 0;
     std::size_t i = 0;
 
-    // Process 16 int8s per iteration
-    while (i < end16) {
-        int8x16_t v1 = vld1q_s8(&a[i]);
-        int8x16_t v2 = vld1q_s8(&b[i]);
+    while (i < size) {
+        const std::size_t chunk_end = (size - i < kChunk) ? size : (i + kChunk);
+        int32x4_t dot_acc = vdupq_n_s32(0);
+        int32x4_t a_mag_acc = vdupq_n_s32(0);
+        int32x4_t b_mag_acc = vdupq_n_s32(0);
 
-        // Compute dot products: a·b, a·a, b·b
-        dot_acc = vdotq_s32(dot_acc, v1, v2);
-        a_mag_acc = vdotq_s32(a_mag_acc, v1, v1);
-        b_mag_acc = vdotq_s32(b_mag_acc, v2, v2);
+        // Process 16 int8s per iteration
+        while (i + 16 <= chunk_end) {
+            int8x16_t v1 = vld1q_s8(&a[i]);
+            int8x16_t v2 = vld1q_s8(&b[i]);
 
-        i += 16;
+            // Compute dot products: a·b, a·a, b·b
+            dot_acc = vdotq_s32(dot_acc, v1, v2);
+            a_mag_acc = vdotq_s32(a_mag_acc, v1, v1);
+            b_mag_acc = vdotq_s32(b_mag_acc, v2, v2);
+
+            i += 16;
+        }
+
+        // Reduce accumulators
+        dot += static_cast<std::int64_t>(vaddvq_s32(dot_acc));
+        a_mag += static_cast<std::int64_t>(vaddvq_s32(a_mag_acc));
+        b_mag += static_cast<std::int64_t>(vaddvq_s32(b_mag_acc));
+        if (chunk_end == size) {
+            break;
+        }
     }
-
-    // Reduce accumulators
-    std::int32_t dot = vaddvq_s32(dot_acc);
-    std::int32_t a_mag = vaddvq_s32(a_mag_acc);
-    std::int32_t b_mag = vaddvq_s32(b_mag_acc);
 
     // Handle remaining elements (scalar)
     while (i < size) {
-        std::int32_t ai = static_cast<std::int32_t>(a[i]);
-        std::int32_t bi = static_cast<std::int32_t>(b[i]);
+        const std::int64_t ai = static_cast<std::int64_t>(a[i]);
+        const std::int64_t bi = static_cast<std::int64_t>(b[i]);
         dot += ai * bi;
         a_mag += ai * ai;
         b_mag += bi * bi;
@@ -527,7 +988,7 @@ inline float inner_product_int8_neon_dotprod(std::span<const std::int8_t> a,
                                              std::span<const std::int8_t> b) {
     return 1.0f - static_cast<float>(dot_product_int8_neon_dotprod(a, b));
 }
-#endif // __ARM_FEATURE_DOTPROD
+#endif // __ARM_FEATURE_DOTPROD || SQLITE_VEC_ENABLE_DOTPROD
 
 } // namespace sqlite_vec_cpp::distances::simd
 

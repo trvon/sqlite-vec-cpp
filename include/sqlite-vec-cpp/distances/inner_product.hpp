@@ -54,6 +54,13 @@ template <concepts::IntegerElement T>
 float inner_product_distance_int(std::span<const T> a, std::span<const T> b) {
     assert(a.size() == b.size());
 
+    if constexpr (std::is_same_v<T, std::int8_t>) {
+        std::int64_t dot = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<std::int64_t>(a[i]) * static_cast<std::int64_t>(b[i]);
+        }
+        return 1.0f - static_cast<float>(dot);
+    }
     float dot = 0.0f;
     for (std::size_t i = 0; i < a.size(); ++i) {
         dot += static_cast<float>(a[i]) * static_cast<float>(b[i]);
@@ -119,31 +126,85 @@ inline float inner_product_float_neon(std::span<const float> a, std::span<const 
 
 #ifdef SQLITE_VEC_ENABLE_AVX
 namespace simd {
-/// AVX-optimized inner product for float vectors
+/// AVX-optimized inner product distance (1 - dot) for float vectors
+/// 4-way unrolled accumulators (32 floats/iter) with 8-float and scalar tails.
 inline float inner_product_float_avx(std::span<const float> a, std::span<const float> b) {
     assert(a.size() == b.size());
-    assert(a.size() % 8 == 0 && "Size must be multiple of 8 for AVX");
+    const std::size_t size = a.size();
 
-    __m256 sum_vec = _mm256_setzero_ps();
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    __m256 sum2 = _mm256_setzero_ps();
+    __m256 sum3 = _mm256_setzero_ps();
 
-    for (std::size_t i = 0; i < a.size(); i += 8) {
-        __m256 a_vec = _mm256_loadu_ps(&a[i]);
-        __m256 b_vec = _mm256_loadu_ps(&b[i]);
-        sum_vec = simd::avx_fmadd_ps(a_vec, b_vec, sum_vec);
+    std::size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        sum0 = simd::avx_fmadd_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]), sum0);
+        sum1 = simd::avx_fmadd_ps(_mm256_loadu_ps(&a[i + 8]), _mm256_loadu_ps(&b[i + 8]), sum1);
+        sum2 = simd::avx_fmadd_ps(_mm256_loadu_ps(&a[i + 16]), _mm256_loadu_ps(&b[i + 16]), sum2);
+        sum3 = simd::avx_fmadd_ps(_mm256_loadu_ps(&a[i + 24]), _mm256_loadu_ps(&b[i + 24]), sum3);
+    }
+    for (; i + 8 <= size; i += 8) {
+        sum0 = simd::avx_fmadd_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]), sum0);
     }
 
-    // Horizontal sum - extract and add lanes
-    __m128 high = _mm256_extractf128_ps(sum_vec, 1);
-    __m128 low = _mm256_castps256_ps128(sum_vec);
-    __m128 sum128 = _mm_add_ps(high, low);
-    sum128 = _mm_hadd_ps(sum128, sum128);
-    sum128 = _mm_hadd_ps(sum128, sum128);
+    float dot = simd::avx_hsum256_ps(
+        _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3)));
 
-    float dot = _mm_cvtss_f32(sum128);
+    for (; i < size; ++i) {
+        dot += a[i] * b[i];
+    }
+
     return 1.0f - dot;
 }
 } // namespace simd
 #endif
+
+/// 4-vector inner product distance (1 - dot) for float vectors
+inline void inner_product_4x(const float* q, const float* d0, const float* d1, const float* d2,
+                             const float* d3, std::size_t dim, float out[4]) noexcept {
+    if (out == nullptr) {
+        return;
+    }
+    if (dim == 0 || q == nullptr || d0 == nullptr || d1 == nullptr || d2 == nullptr ||
+        d3 == nullptr) {
+        out[0] = 1.0f;
+        out[1] = 1.0f;
+        out[2] = 1.0f;
+        out[3] = 1.0f;
+        return;
+    }
+#ifdef SQLITE_VEC_ENABLE_NEON
+    if (dim >= 4) {
+        simd::inner_product_4x_float_neon(q, d0, d1, d2, d3, dim, out);
+        return;
+    }
+#endif
+#ifdef SQLITE_VEC_ENABLE_AVX
+    if (dim >= 8) {
+        simd::inner_product_4x_float_avx(q, d0, d1, d2, d3, dim, out);
+        return;
+    }
+#endif
+#ifdef SQLITE_VEC_X86_RUNTIME_DISPATCH
+    if (dim >= 8 && x86::cpu_has_avx2_fma()) {
+        x86::inner_product_4x_float_avx2(q, d0, d1, d2, d3, dim, out);
+        return;
+    }
+#endif
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (std::size_t i = 0; i < dim; ++i) {
+        const float qi = q[i];
+        s0 += qi * d0[i];
+        s1 += qi * d1[i];
+        s2 += qi * d2[i];
+        s3 += qi * d3[i];
+    }
+    out[0] = 1.0f - s0;
+    out[1] = 1.0f - s1;
+    out[2] = 1.0f - s2;
+    out[3] = 1.0f - s3;
+}
 
 /// Main inner product distance function with SIMD dispatch
 template <concepts::VectorElement T>
@@ -153,8 +214,7 @@ float inner_product_distance(std::span<const T> a, std::span<const T> b) {
     // SIMD optimizations for specific types and sizes
     if constexpr (std::is_same_v<T, float>) {
 #ifdef SQLITE_VEC_ENABLE_AVX
-        // AVX: require 8-element alignment and minimum size
-        if (a.size() >= 8 && a.size() % 8 == 0) {
+        if (a.size() >= 8) {
             return simd::inner_product_float_avx(a, b);
         }
 #endif
@@ -171,7 +231,8 @@ float inner_product_distance(std::span<const T> a, std::span<const T> b) {
 #endif
         return inner_product_distance_float(a, b);
     } else if constexpr (std::is_same_v<T, std::int8_t>) {
-#if defined(SQLITE_VEC_ENABLE_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(SQLITE_VEC_ENABLE_NEON) &&                                                             \
+    (defined(__ARM_FEATURE_DOTPROD) || defined(SQLITE_VEC_ENABLE_DOTPROD))
         if (a.size() >= 16) {
             return simd::inner_product_int8_neon_dotprod(a, b);
         }
@@ -183,6 +244,11 @@ float inner_product_distance(std::span<const T> a, std::span<const T> b) {
 #ifdef SQLITE_VEC_ENABLE_AVX2
         if (a.size() >= 16) {
             return simd::inner_product_int8_avx2(a, b);
+        }
+#endif
+#ifdef SQLITE_VEC_X86_RUNTIME_DISPATCH
+        if (a.size() >= 16 && x86::cpu_has_avx2_fma()) {
+            return 1.0f - static_cast<float>(x86::dot_i8_avx2(a.data(), b.data(), a.size()));
         }
 #endif
         return inner_product_distance_int(a, b);

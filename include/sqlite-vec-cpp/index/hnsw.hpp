@@ -17,6 +17,7 @@
 #include <vector>
 #include "../concepts/distance_metric.hpp"
 #include "../concepts/vector_element.hpp"
+#include "../distances/batch.hpp"
 #include "../distances/inner_product.hpp"
 #include "../distances/l2.hpp"
 #include "hnsw_node.hpp"
@@ -45,6 +46,88 @@
 #endif
 
 namespace sqlite_vec_cpp::index {
+
+namespace detail {
+
+struct HeapMaxCmp {
+    bool operator()(const std::pair<float, size_t>& a,
+                    const std::pair<float, size_t>& b) const noexcept {
+        return a.first < b.first;
+    }
+};
+
+struct HeapMinCmp {
+    bool operator()(const std::pair<float, size_t>& a,
+                    const std::pair<float, size_t>& b) const noexcept {
+        return a.first > b.first;
+    }
+};
+
+/// Thread-local scratch space for HNSW beam search, eliminating per-query heap allocations.
+struct BeamSearchScratch {
+    ResettableHeap<std::pair<float, size_t>, HeapMaxCmp> top_candidates;
+    ResettableHeap<std::pair<float, size_t>, HeapMaxCmp> exploration_bound;
+    ResettableHeap<std::pair<float, size_t>, HeapMinCmp> candidates;
+    std::vector<size_t> unvisited_dense;
+    std::vector<const void*> unvisited_nodes;
+    bool in_use = false;
+
+    void prepare(size_t ef) {
+        top_candidates.clear();
+        exploration_bound.clear();
+        candidates.clear();
+        top_candidates.reserve(ef + 1);
+        exploration_bound.reserve(ef + 1);
+        candidates.reserve(ef + 1);
+        if (unvisited_dense.capacity() < 128) {
+            unvisited_dense.reserve(128);
+            unvisited_nodes.reserve(128);
+        }
+    }
+};
+
+/// RAII guard for thread-local BeamSearchScratch with re-entrancy fallback.
+class ScopedBeamScratch {
+    BeamSearchScratch* scratch_ = nullptr;
+    BeamSearchScratch fallback_{};
+    bool uses_tl_ = false;
+
+    static BeamSearchScratch& tls_scratch() {
+        // Function-local TLS avoids duplicate TLS init symbols on MinGW multi-TU builds.
+        static thread_local BeamSearchScratch scratch{};
+        return scratch;
+    }
+
+public:
+    explicit ScopedBeamScratch(size_t ef) {
+        auto& tl = tls_scratch();
+        if (!tl.in_use) {
+            // Prepare before marking in_use so a throwing allocation inside
+            // prepare() cannot leave tl.in_use permanently true.
+            tl.prepare(ef);
+            tl.in_use = true;
+            scratch_ = &tl;
+            uses_tl_ = true;
+        } else {
+            fallback_.prepare(ef);
+            scratch_ = &fallback_;
+            uses_tl_ = false;
+        }
+    }
+
+    ~ScopedBeamScratch() {
+        if (uses_tl_) {
+            scratch_->in_use = false;
+        }
+    }
+
+    ScopedBeamScratch(const ScopedBeamScratch&) = delete;
+    ScopedBeamScratch& operator=(const ScopedBeamScratch&) = delete;
+
+    [[nodiscard]] BeamSearchScratch& get() noexcept { return *scratch_; }
+};
+
+} // namespace detail
 
 // Forward declaration for friend access
 template <concepts::VectorElement, typename> class HNSWQuantizedSearch;
@@ -1632,11 +1715,18 @@ private:
             *stats = {};
         }
 
+        alignas(32) float norm_stack[2048];
         std::vector<float> norm_query;
         std::span<const float> effective_query = query;
         if (config_.normalize_vectors) {
-            norm_query = normalize_vector(query);
-            effective_query = std::span<const float>(norm_query);
+            if (query.size() <= 2048) {
+                std::copy(query.begin(), query.end(), norm_stack);
+                normalize_vector_inplace(std::span<float>(norm_stack, query.size()));
+                effective_query = std::span<const float>(norm_stack, query.size());
+            } else {
+                norm_query = normalize_vector(query);
+                effective_query = std::span<const float>(norm_query);
+            }
         }
 
         ef_search = std::max(ef_search, k);
@@ -1743,17 +1833,15 @@ private:
     std::vector<std::pair<size_t, float>> beam_search_layer_unlocked(std::span<const float> query,
                                                                      size_t entry_point, size_t ef,
                                                                      size_t layer) const {
-        auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp)>
-            top_candidates(cmp);
+        detail::ScopedBeamScratch scratch_guard(ef);
+        auto& scratch = scratch_guard.get();
+        auto& top_candidates = scratch.top_candidates;
+        auto& candidates = scratch.candidates;
+        auto& unvisited_dense = scratch.unvisited_dense;
+        auto& unvisited_nodes = scratch.unvisited_nodes;
 
-        auto cmp_min = [](const auto& a, const auto& b) { return a.first > b.first; };
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp_min)>
-            candidates(cmp_min);
-
-        auto& visited = ThreadLocalVisitedPool::get(dense_nodes_.size() + 1);
+        ScopedVisitedTracker visited_guard(dense_nodes_.size() + 1);
+        auto& visited = visited_guard.get();
 
         const auto* entry_node = try_get_node(entry_point);
         if (!entry_node)
@@ -1783,6 +1871,41 @@ private:
             candidates.emplace(std::numeric_limits<float>::max(), entry_dense);
         }
 
+        constexpr bool kIsFloatL2 =
+            std::same_as<StorageT, float> && std::same_as<MetricT, distances::L2Metric<float>>;
+        constexpr bool kIsFloatIP = std::same_as<StorageT, float> &&
+                                    std::same_as<MetricT, distances::InnerProductMetric<float>>;
+        const bool use_batch4_l2 =
+            std::same_as<StorageT, float> && !config_.normalize_vectors && kIsFloatL2;
+        const bool use_batch4_ip =
+            std::same_as<StorageT, float> && (config_.normalize_vectors || kIsFloatIP);
+        const bool use_batch4 = use_batch4_l2 || use_batch4_ip;
+
+        auto process_neighbor = [&](size_t neighbor_dense, const NodeType* neighbor_node,
+                                    float neighbor_dist) {
+            if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
+                return;
+
+            const float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
+                                                                  : neighbor_dist;
+
+            const bool should_explore =
+                top_candidates.size() < ef || scored < top_candidates.top().first;
+
+            if (should_explore) {
+                candidates.emplace(scored, neighbor_dense);
+            }
+
+            if (is_active(neighbor_node->id)) {
+                if (top_candidates.size() < ef || scored < top_candidates.top().first) {
+                    top_candidates.emplace(scored, neighbor_dense);
+                    if (top_candidates.size() > ef) {
+                        top_candidates.pop();
+                    }
+                }
+            }
+        };
+
         const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
         size_t expansions = 0;
 
@@ -1804,67 +1927,68 @@ private:
 
             const auto& neighbors = current_node->neighbors_dense_unlocked(layer);
 
-            // Prefetch first unvisited neighbor via direct dense_nodes_ index
+            unvisited_dense.clear();
+            unvisited_nodes.clear();
             for (size_t neighbor_dense : neighbors) {
-                if (neighbor_dense >= dense_nodes_.size())
-                    continue;
-                if (!visited.is_visited(neighbor_dense)) {
-                    prefetch_node_ptr(dense_nodes_[neighbor_dense]);
-                    break;
-                }
-            }
-
-            size_t prefetch_idx = 0;
-            for (size_t i = 0; i < neighbors.size(); ++i) {
-                const size_t neighbor_dense = neighbors[i];
                 if (neighbor_dense >= dense_nodes_.size() || visited.is_visited(neighbor_dense))
                     continue;
                 visited.visit(neighbor_dense);
-
                 const auto* neighbor_node = dense_nodes_[neighbor_dense];
                 if (!neighbor_node)
                     continue;
-
-                // Prefetch next unvisited neighbor
-                for (size_t j = i + 1; j < neighbors.size() && prefetch_idx <= i; ++j) {
-                    const size_t next_dense = neighbors[j];
-                    if (next_dense < dense_nodes_.size() && !visited.is_visited(next_dense)) {
-                        prefetch_node_ptr(dense_nodes_[next_dense]);
-                        prefetch_idx = j;
-                        break;
-                    }
+                if (unvisited_nodes.size() < 4) {
+                    prefetch_node_ptr(neighbor_node);
                 }
+                unvisited_dense.push_back(neighbor_dense);
+                unvisited_nodes.push_back(neighbor_node);
+            }
 
-                float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
-                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
-                    continue;
-
-                float scored = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
-                                                                : neighbor_dist;
-
-                bool should_explore =
-                    top_candidates.size() < ef || scored < top_candidates.top().first;
-
-                if (should_explore) {
-                    candidates.emplace(scored, neighbor_dense);
-                }
-
-                if (is_active(neighbor_node->id)) {
-                    if (top_candidates.size() < ef || scored < top_candidates.top().first) {
-                        top_candidates.emplace(scored, neighbor_dense);
-                        if (top_candidates.size() > ef) {
-                            top_candidates.pop();
+            const size_t count = unvisited_dense.size();
+            size_t idx = 0;
+            if constexpr (std::same_as<StorageT, float>) {
+                if (use_batch4) {
+                    const size_t dim = query.size();
+                    for (; idx + 4 <= count; idx += 4) {
+                        const size_t pf_end = std::min(idx + 8, count);
+                        for (size_t p = idx + 4; p < pf_end; ++p) {
+                            prefetch_node_ptr(static_cast<const NodeType*>(unvisited_nodes[p]));
                         }
+                        const auto* n0 = static_cast<const NodeType*>(unvisited_nodes[idx + 0]);
+                        const auto* n1 = static_cast<const NodeType*>(unvisited_nodes[idx + 1]);
+                        const auto* n2 = static_cast<const NodeType*>(unvisited_nodes[idx + 2]);
+                        const auto* n3 = static_cast<const NodeType*>(unvisited_nodes[idx + 3]);
+                        float dists[4];
+                        if (use_batch4_l2) {
+                            distances::l2_squared_distance_4x(query.data(), n0->vector.data(),
+                                                              n1->vector.data(), n2->vector.data(),
+                                                              n3->vector.data(), dim, dists);
+                        } else {
+                            distances::inner_product_4x(query.data(), n0->vector.data(),
+                                                        n1->vector.data(), n2->vector.data(),
+                                                        n3->vector.data(), dim, dists);
+                        }
+                        process_neighbor(unvisited_dense[idx + 0], n0, dists[0]);
+                        process_neighbor(unvisited_dense[idx + 1], n1, dists[1]);
+                        process_neighbor(unvisited_dense[idx + 2], n2, dists[2]);
+                        process_neighbor(unvisited_dense[idx + 3], n3, dists[3]);
                     }
                 }
             }
+
+            for (; idx < count; ++idx) {
+                if (idx + 2 < count) {
+                    prefetch_node_ptr(static_cast<const NodeType*>(unvisited_nodes[idx + 2]));
+                }
+                const auto* neighbor_node = static_cast<const NodeType*>(unvisited_nodes[idx]);
+                const float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
+                process_neighbor(unvisited_dense[idx], neighbor_node, neighbor_dist);
+            }
         }
 
+        const auto& top_vec = top_candidates.container();
         std::vector<std::pair<size_t, float>> result;
-        result.reserve(top_candidates.size());
-        while (!top_candidates.empty()) {
-            auto [dist, dense_id] = top_candidates.top();
-            top_candidates.pop();
+        result.reserve(top_vec.size());
+        for (const auto& [dist, dense_id] : top_vec) {
             result.emplace_back(dense_nodes_[dense_id]->id, dist);
         }
 
@@ -2058,17 +2182,13 @@ private:
     std::vector<std::pair<size_t, float>> beam_search_layer_batch(std::span<const float> query,
                                                                   size_t entry_point, size_t ef,
                                                                   size_t layer) const {
-        auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp)>
-            top_candidates(cmp);
+        detail::ScopedBeamScratch scratch_guard(ef);
+        auto& scratch = scratch_guard.get();
+        auto& top_candidates = scratch.top_candidates;
+        auto& candidates = scratch.candidates;
 
-        auto cmp_min = [](const auto& a, const auto& b) { return a.first > b.first; };
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp_min)>
-            candidates(cmp_min);
-
-        auto& visited = ThreadLocalVisitedPool::get(dense_nodes_.size() + 1);
+        ScopedVisitedTracker visited_guard(dense_nodes_.size() + 1);
+        auto& visited = visited_guard.get();
 
         const auto* entry_node = try_get_node(entry_point);
         if (!entry_node)
@@ -2300,29 +2420,18 @@ private:
         if (min_results == 0) {
             min_results = ef;
         }
-        auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
-        std::vector<std::pair<float, size_t>> top_storage;
-        top_storage.reserve(ef + 1);
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp)>
-            top_candidates(cmp, std::move(top_storage));
-
-        std::vector<std::pair<float, size_t>> exploration_storage;
-        exploration_storage.reserve(ef + 1);
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp)>
-            exploration_bound(cmp, std::move(exploration_storage));
-
-        auto cmp_min = [](const auto& a, const auto& b) { return a.first > b.first; };
-        std::vector<std::pair<float, size_t>> candidate_storage;
-        candidate_storage.reserve(ef + 1);
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp_min)>
-            candidates(cmp_min, std::move(candidate_storage));
+        detail::ScopedBeamScratch scratch_guard(ef);
+        auto& scratch = scratch_guard.get();
+        auto& top_candidates = scratch.top_candidates;
+        auto& exploration_bound = scratch.exploration_bound;
+        auto& candidates = scratch.candidates;
+        auto& unvisited_dense = scratch.unvisited_dense;
+        auto& unvisited_nodes = scratch.unvisited_nodes;
 
         // Use thread-local visited tracker instead of allocating unordered_set
         // This avoids heap allocation per search call
-        auto& visited = ThreadLocalVisitedPool::get(dense_nodes_.size() + 1);
+        ScopedVisitedTracker visited_guard(dense_nodes_.size() + 1);
+        auto& visited = visited_guard.get();
 
         const bool check_deleted = !deleted_ids_.empty();
         auto passes_filter = [&](size_t id) {
@@ -2378,6 +2487,48 @@ private:
             return {};
         }
 
+        constexpr bool kIsFloatL2 =
+            std::same_as<StorageT, float> && std::same_as<MetricT, distances::L2Metric<float>>;
+        constexpr bool kIsFloatIP = std::same_as<StorageT, float> &&
+                                    std::same_as<MetricT, distances::InnerProductMetric<float>>;
+        const bool use_batch4_l2 =
+            std::same_as<StorageT, float> && !config_.normalize_vectors && kIsFloatL2;
+        const bool use_batch4_ip =
+            std::same_as<StorageT, float> && (config_.normalize_vectors || kIsFloatIP);
+        const bool use_batch4 = use_batch4_l2 || use_batch4_ip;
+
+        auto process_neighbor = [&](size_t neighbor_dense, const NodeType* neighbor_node,
+                                    float neighbor_dist) {
+            if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
+                return;
+
+            const float score = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
+                                                                 : neighbor_dist;
+
+            const bool need_more = top_candidates.size() < min_results;
+            const bool should_explore =
+                need_more || exploration_bound.size() < ef || score < exploration_bound.top().first;
+
+            if (should_explore) {
+                candidates.emplace(score, neighbor_dense);
+                exploration_bound.emplace(score, neighbor_dense);
+                if (exploration_bound.size() > ef) {
+                    exploration_bound.pop();
+                }
+            }
+
+            if (passes_filter(neighbor_node->id)) {
+                if (top_candidates.size() < ef || score < top_candidates.top().first) {
+                    top_candidates.emplace(score, neighbor_dense);
+                    if (top_candidates.size() > ef) {
+                        top_candidates.pop();
+                    }
+                }
+            } else if (stats) {
+                ++stats->filter_rejections;
+            }
+        };
+
         // Bounded expansion cap for sparse filters / heavily deleted graphs when
         // top_candidates has not yet reached min_results.
         const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
@@ -2407,77 +2558,74 @@ private:
             // Direct dense-ID neighbor list: zero hash lookups per hop
             const auto& neighbors = search_dense_neighbors<ReadMostly>(*current_node, layer);
 
-            // Prefetch first unvisited neighbor's vector data before entering loop
+            unvisited_dense.clear();
+            unvisited_nodes.clear();
             for (size_t neighbor_dense : neighbors) {
-                if (neighbor_dense < dense_nodes_.size() && !visited.is_visited(neighbor_dense)) {
-                    prefetch_node_ptr(dense_nodes_[neighbor_dense]);
-                    break;
-                }
-            }
-
-            size_t prefetch_idx = 0;
-            for (size_t i = 0; i < neighbors.size(); ++i) {
-                const size_t neighbor_dense = neighbors[i];
                 if (neighbor_dense >= dense_nodes_.size() || visited.is_visited(neighbor_dense))
                     continue;
                 visited.visit(neighbor_dense);
-
                 const auto* neighbor_node = dense_nodes_[neighbor_dense];
                 if (!neighbor_node)
                     continue;
+                if (unvisited_nodes.size() < 4) {
+                    prefetch_node_ptr(neighbor_node);
+                }
+                unvisited_dense.push_back(neighbor_dense);
+                unvisited_nodes.push_back(neighbor_node);
+            }
 
-                // Prefetch next unvisited neighbor while we compute distance for current
-                for (size_t j = i + 1; j < neighbors.size() && prefetch_idx <= i; ++j) {
-                    const size_t next_dense = neighbors[j];
-                    if (next_dense < dense_nodes_.size() && !visited.is_visited(next_dense)) {
-                        prefetch_node_ptr(dense_nodes_[next_dense]);
-                        prefetch_idx = j;
-                        break;
+            const size_t count = unvisited_dense.size();
+            size_t idx = 0;
+            if constexpr (std::same_as<StorageT, float>) {
+                if (use_batch4) {
+                    const size_t dim = query.size();
+                    for (; idx + 4 <= count; idx += 4) {
+                        const size_t pf_end = std::min(idx + 8, count);
+                        for (size_t p = idx + 4; p < pf_end; ++p) {
+                            prefetch_node_ptr(static_cast<const NodeType*>(unvisited_nodes[p]));
+                        }
+                        const auto* n0 = static_cast<const NodeType*>(unvisited_nodes[idx + 0]);
+                        const auto* n1 = static_cast<const NodeType*>(unvisited_nodes[idx + 1]);
+                        const auto* n2 = static_cast<const NodeType*>(unvisited_nodes[idx + 2]);
+                        const auto* n3 = static_cast<const NodeType*>(unvisited_nodes[idx + 3]);
+                        float dists[4];
+                        if (use_batch4_l2) {
+                            distances::l2_squared_distance_4x(query.data(), n0->vector.data(),
+                                                              n1->vector.data(), n2->vector.data(),
+                                                              n3->vector.data(), dim, dists);
+                        } else {
+                            distances::inner_product_4x(query.data(), n0->vector.data(),
+                                                        n1->vector.data(), n2->vector.data(),
+                                                        n3->vector.data(), dim, dists);
+                        }
+                        if (stats) {
+                            stats->distance_evals += 4;
+                        }
+                        process_neighbor(unvisited_dense[idx + 0], n0, dists[0]);
+                        process_neighbor(unvisited_dense[idx + 1], n1, dists[1]);
+                        process_neighbor(unvisited_dense[idx + 2], n2, dists[2]);
+                        process_neighbor(unvisited_dense[idx + 3], n3, dists[3]);
                     }
                 }
+            }
 
-                float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
+            for (; idx < count; ++idx) {
+                if (idx + 2 < count) {
+                    prefetch_node_ptr(static_cast<const NodeType*>(unvisited_nodes[idx + 2]));
+                }
+                const auto* neighbor_node = static_cast<const NodeType*>(unvisited_nodes[idx]);
+                const float neighbor_dist = comparable_distance_query_node(query, *neighbor_node);
                 if (stats) {
                     ++stats->distance_evals;
                 }
-                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
-                    continue;
-
-                const float score = config_.clamp_negative_distances
-                                        ? std::max(0.0f, neighbor_dist)
-                                        : neighbor_dist;
-
-                const bool need_more = top_candidates.size() < min_results;
-                const bool should_explore =
-                    need_more || exploration_bound.size() < ef ||
-                    score < exploration_bound.top().first;
-
-                if (should_explore) {
-                    candidates.emplace(score, neighbor_dense);
-                    exploration_bound.emplace(score, neighbor_dense);
-                    if (exploration_bound.size() > ef) {
-                        exploration_bound.pop();
-                    }
-                }
-
-                if (passes_filter(neighbor_node->id)) {
-                    if (top_candidates.size() < ef || score < top_candidates.top().first) {
-                        top_candidates.emplace(score, neighbor_dense);
-                        if (top_candidates.size() > ef) {
-                            top_candidates.pop();
-                        }
-                    }
-                } else if (stats) {
-                    ++stats->filter_rejections;
-                }
+                process_neighbor(unvisited_dense[idx], neighbor_node, neighbor_dist);
             }
         }
 
+        const auto& top_vec = top_candidates.container();
         std::vector<std::pair<size_t, float>> result;
-        result.reserve(top_candidates.size());
-        while (!top_candidates.empty()) {
-            auto [dist, dense_id] = top_candidates.top();
-            top_candidates.pop();
+        result.reserve(top_vec.size());
+        for (const auto& [dist, dense_id] : top_vec) {
             // Distances are already clamped to >= 0 when added
             result.emplace_back(dense_nodes_[dense_id]->id, dist);
         }
@@ -2514,23 +2662,31 @@ private:
     // ========== Quantized Two-Stage Search (private, friend-accessible) ==========
 
     /// Two-stage search: quantized distances for graph traversal, exact FP32 for reranking.
-    /// Only available for L2-family metrics. Called by HNSWQuantizedSearch.
-    template <typename ApproxDistFn, typename PrefetchFn>
+    /// Overload accepting an explicit 4-way batch distance callable `approx_dist_batch4(id0,id1,id2,id3,out)`.
+    template <typename ApproxDistFn, typename ApproxDistBatch4Fn, typename PrefetchFn>
     requires(concepts::traits::is_l2_family_v<MetricT>)
     std::vector<std::pair<size_t, float>>
-    search_quantized_rerank(std::span<const float> query, size_t k, size_t ef_search,
-                            size_t rerank_factor, ApproxDistFn&& approx_dist,
-                            PrefetchFn&& prefetch_fn, const FilterFn& filter = nullptr,
-                            SearchStats* stats = nullptr) const {
+    search_quantized_rerank_impl(std::span<const float> query, size_t k, size_t ef_search,
+                                 size_t rerank_factor, ApproxDistFn&& approx_dist,
+                                 ApproxDistBatch4Fn&& approx_dist_batch4, PrefetchFn&& prefetch_fn,
+                                 const FilterFn& filter = nullptr, SearchStats* stats = nullptr,
+                                 std::span<const size_t> preferred_entries = {}) const {
         if (stats) {
             *stats = {};
         }
 
-        std::vector<float> norm_query;
+        alignas(32) float norm_stack[2048];
+        std::vector<float> norm_heap;
         std::span<const float> effective_query = query;
         if (config_.normalize_vectors) {
-            norm_query = normalize_vector(query);
-            effective_query = std::span<const float>(norm_query);
+            if (query.size() <= 2048) {
+                std::copy(query.begin(), query.end(), norm_stack);
+                normalize_vector_inplace(std::span<float>(norm_stack, query.size()));
+                effective_query = std::span<const float>(norm_stack, query.size());
+            } else {
+                norm_heap = normalize_vector(query);
+                effective_query = std::span<const float>(norm_heap);
+            }
         }
 
         size_t expanded_ef = ef_search * rerank_factor;
@@ -2546,15 +2702,21 @@ private:
 
         // Stage 1: Greedy descent through upper layers (cheap, use FP32)
         size_t current = entry_point_id_.load(std::memory_order_acquire);
-        for (size_t lc = entry_point_layer_.load(std::memory_order_acquire); lc > 0; --lc) {
-            current = greedy_search_layer_shared<true>(effective_query, current, lc, filter_ptr,
-                                                       stats);
+        std::span<const size_t> additional_entries;
+        if (!preferred_entries.empty()) {
+            current = preferred_entries.front();
+            additional_entries = preferred_entries.subspan(1);
+        } else {
+            for (size_t lc = entry_point_layer_.load(std::memory_order_acquire); lc > 0; --lc) {
+                current = greedy_search_layer_shared<true>(effective_query, current, lc, filter_ptr,
+                                                           stats);
+            }
         }
 
         // Stage 2: Beam search at layer 0 using quantized distances (returns (dense_id, approx_d))
         auto approx_candidates = beam_search_layer_quantized(
-            effective_query, current, expanded_ef, 0, filter_ptr, approx_dist, prefetch_fn, stats,
-            k);
+            effective_query, current, expanded_ef, 0, filter_ptr, approx_dist, approx_dist_batch4,
+            prefetch_fn, additional_entries, stats, k);
 
         // Stage 3: Rerank with exact FP32 distances via direct dense_nodes_ index
         std::vector<std::pair<size_t, float>> reranked;
@@ -2584,51 +2746,112 @@ private:
         return reranked;
     }
 
-    /// Beam search using a user-supplied approximate distance function.
-    /// Runs inside the HNSW internals with visited pool, prefetching, and
-    /// dense-ID neighbor access — zero hash lookups per hop.
+    /// Two-stage search: quantized distances for graph traversal, exact FP32 for reranking.
+    /// Only available for L2-family metrics. Called by HNSWQuantizedSearch.
+    /// Automatically uses 4-way batching if `approx_dist` provides `.batch4(id0,id1,id2,id3,out)`.
+    template <typename ApproxDistFn, typename PrefetchFn>
+    requires(concepts::traits::is_l2_family_v<MetricT>)
+    std::vector<std::pair<size_t, float>>
+    search_quantized_rerank(std::span<const float> query, size_t k, size_t ef_search,
+                            size_t rerank_factor, ApproxDistFn&& approx_dist,
+                            PrefetchFn&& prefetch_fn, const FilterFn& filter = nullptr,
+                            SearchStats* stats = nullptr,
+                            std::span<const size_t> preferred_entries = {}) const {
+        if constexpr (requires(float out[4]) {
+                          approx_dist.batch4(size_t{0}, size_t{0}, size_t{0}, size_t{0}, out);
+                      }) {
+            auto batch4_fn = [&approx_dist](size_t id0, size_t id1, size_t id2, size_t id3,
+                                            float out[4]) {
+                approx_dist.batch4(id0, id1, id2, id3, out);
+            };
+            return search_quantized_rerank_impl(query, k, ef_search, rerank_factor,
+                                                std::forward<ApproxDistFn>(approx_dist), batch4_fn,
+                                                std::forward<PrefetchFn>(prefetch_fn), filter,
+                                                stats, preferred_entries);
+        } else {
+            return search_quantized_rerank_impl(query, k, ef_search, rerank_factor,
+                                                std::forward<ApproxDistFn>(approx_dist), nullptr,
+                                                std::forward<PrefetchFn>(prefetch_fn), filter,
+                                                stats, preferred_entries);
+        }
+    }
+
+    /// Two-stage search overload with explicit 4-way batch distance kernel.
+    template <typename ApproxDistFn, typename ApproxDistBatch4Fn, typename PrefetchFn>
+    requires(concepts::traits::is_l2_family_v<MetricT> &&
+             std::invocable<ApproxDistBatch4Fn&, size_t, size_t, size_t, size_t, float*>)
+    std::vector<std::pair<size_t, float>>
+    search_quantized_rerank(std::span<const float> query, size_t k, size_t ef_search,
+                            size_t rerank_factor, ApproxDistFn&& approx_dist,
+                            ApproxDistBatch4Fn&& approx_dist_batch4, PrefetchFn&& prefetch_fn,
+                            const FilterFn& filter = nullptr, SearchStats* stats = nullptr,
+                            std::span<const size_t> preferred_entries = {}) const {
+        return search_quantized_rerank_impl(
+            query, k, ef_search, rerank_factor, std::forward<ApproxDistFn>(approx_dist),
+            std::forward<ApproxDistBatch4Fn>(approx_dist_batch4),
+            std::forward<PrefetchFn>(prefetch_fn), filter, stats, preferred_entries);
+    }
+
+    /// Two-stage search directly over a quantized store supporting `distance_batch4`.
+    template <typename QuantStoreT, typename PreparedQueryT>
+    requires(concepts::traits::is_l2_family_v<MetricT>)
+    std::vector<std::pair<size_t, float>>
+    search_quantized_rerank_store(std::span<const float> query, size_t k, size_t ef_search,
+                                  size_t rerank_factor, const QuantStoreT& quant_store,
+                                  const PreparedQueryT& pq, const FilterFn& filter = nullptr,
+                                  SearchStats* stats = nullptr,
+                                  std::span<const size_t> preferred_entries = {}) const {
+        auto approx_dist = [&quant_store, &pq](std::span<const float> /*q*/,
+                                               size_t dense_id) -> float {
+            return quant_store.l2_distance_squared(pq, dense_id);
+        };
+        auto prefetch_fn = [&quant_store](size_t dense_id) { quant_store.prefetch(dense_id); };
+        if constexpr (requires(float out[4]) {
+                          quant_store.distance_batch4(pq, size_t{0}, size_t{0}, size_t{0},
+                                                      size_t{0}, out);
+                      }) {
+            auto approx_batch4 = [&quant_store, &pq](size_t id0, size_t id1, size_t id2,
+                                                     size_t id3, float out[4]) {
+                quant_store.distance_batch4(pq, id0, id1, id2, id3, out);
+            };
+            return search_quantized_rerank_impl(query, k, ef_search, rerank_factor, approx_dist,
+                                                approx_batch4, prefetch_fn, filter, stats,
+                                                preferred_entries);
+        } else {
+            return search_quantized_rerank_impl(query, k, ef_search, rerank_factor, approx_dist,
+                                                nullptr, prefetch_fn, filter, stats,
+                                                preferred_entries);
+        }
+    }
+
+    /// Beam search using a user-supplied approximate distance function (and optional 4-way batch).
+    /// Runs inside the HNSW internals with visited pool, prefetching, zero-alloc scratch heaps,
+    /// and dense-ID neighbor access — zero hash lookups per hop.
     /// Returns (dense_id, approx_dist) pairs sorted by approx_dist.
     ///
     /// @tparam ApproxDistFn float(std::span<const float> query, size_t dense_id)
+    /// @tparam ApproxDistBatch4Fn void(size_t id0, size_t id1, size_t id2, size_t id3, float out[4]) or nullptr_t
     /// @tparam PrefetchFn void(size_t dense_id)
-    template <typename ApproxDistFn, typename PrefetchFn>
+    template <typename ApproxDistFn, typename ApproxDistBatch4Fn, typename PrefetchFn>
     requires(concepts::traits::is_l2_family_v<MetricT>)
     std::vector<std::pair<size_t, float>>
     beam_search_layer_quantized(std::span<const float> query, size_t entry_point, size_t ef,
                                 size_t layer, const FilterFn* filter, ApproxDistFn&& approx_dist,
-                                PrefetchFn&& prefetch_fn, SearchStats* stats = nullptr,
-                                size_t min_results = 0) const {
+                                ApproxDistBatch4Fn&& approx_dist_batch4, PrefetchFn&& prefetch_fn,
+                                std::span<const size_t> additional_entry_points = {},
+                                SearchStats* stats = nullptr, size_t min_results = 0) const {
         if (min_results == 0) {
             min_results = ef;
         }
-        auto cmp = [](const auto& a, const auto& b) { return a.first < b.first; };
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp)>
-            top_candidates(cmp);
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp)>
-            exploration_bound(cmp);
+        detail::ScopedBeamScratch scratch_guard(ef);
+        auto& scratch = scratch_guard.get();
+        auto& top_candidates = scratch.top_candidates;
+        auto& exploration_bound = scratch.exploration_bound;
+        auto& candidates = scratch.candidates;
+        auto& unvisited_dense = scratch.unvisited_dense;
 
-        auto cmp_min = [](const auto& a, const auto& b) { return a.first > b.first; };
-        std::priority_queue<std::pair<float, size_t>, std::vector<std::pair<float, size_t>>,
-                            decltype(cmp_min)>
-            candidates(cmp_min);
-
-        auto& visited = ThreadLocalVisitedPool::get(dense_nodes_.size() + 1);
-
-        const auto* entry_node = try_get_node(entry_point);
-        if (!entry_node)
-            return {};
-
-        const size_t entry_dense = entry_node->dense_id;
-        if (entry_dense >= dense_nodes_.size())
-            return {};
-
-        float entry_dist = approx_dist(query, entry_dense);
-        if (stats) {
-            ++stats->distance_evals;
-        }
-        visited.visit(entry_dense);
+        ScopedVisitedTracker visited_guard(dense_nodes_.size() + 1);
+        auto& visited = visited_guard.get();
 
         const bool check_deleted = !deleted_ids_.empty();
         auto passes_filter_dense = [&](size_t dense_id) {
@@ -2645,19 +2868,80 @@ private:
         const float kDistanceEpsilon =
             config_.clamp_negative_distances ? -1e-5f : std::numeric_limits<float>::lowest();
 
-        if (std::isfinite(entry_dist) && entry_dist >= kDistanceEpsilon) {
-            float score =
-                config_.clamp_negative_distances ? std::max(0.0f, entry_dist) : entry_dist;
-            candidates.emplace(score, entry_dense);
-            exploration_bound.emplace(score, entry_dense);
-            if (passes_filter_dense(entry_dense)) {
-                top_candidates.emplace(score, entry_dense);
+        const auto add_entry_point = [&](size_t id) {
+            const auto* node = try_get_node(id);
+            if (!node || node->dense_id >= dense_nodes_.size() ||
+                visited.is_visited(node->dense_id)) {
+                return;
+            }
+            const size_t dense_id = node->dense_id;
+            const float dist = approx_dist(query, dense_id);
+            if (stats) {
+                ++stats->distance_evals;
+            }
+            visited.visit(dense_id);
+
+            if (std::isfinite(dist) && dist >= kDistanceEpsilon) {
+                const float score = config_.clamp_negative_distances ? std::max(0.0f, dist) : dist;
+                candidates.emplace(score, dense_id);
+                exploration_bound.emplace(score, dense_id);
+                if (exploration_bound.size() > ef) {
+                    exploration_bound.pop();
+                }
+                if (passes_filter_dense(dense_id)) {
+                    top_candidates.emplace(score, dense_id);
+                    if (top_candidates.size() > ef) {
+                        top_candidates.pop();
+                    }
+                } else if (stats) {
+                    ++stats->filter_rejections;
+                }
+            } else {
+                candidates.emplace(std::numeric_limits<float>::max(), dense_id);
+            }
+        };
+
+        add_entry_point(entry_point);
+        for (const auto id : additional_entry_points) {
+            add_entry_point(id);
+        }
+        if (candidates.empty()) {
+            return {};
+        }
+
+        auto process_neighbor = [&](size_t neighbor_dense, float neighbor_dist) {
+            if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
+                return;
+
+            const float score = config_.clamp_negative_distances ? std::max(0.0f, neighbor_dist)
+                                                                 : neighbor_dist;
+
+            const bool need_more = top_candidates.size() < min_results;
+            const bool should_explore =
+                need_more || exploration_bound.size() < ef || score < exploration_bound.top().first;
+
+            if (should_explore) {
+                candidates.emplace(score, neighbor_dense);
+                exploration_bound.emplace(score, neighbor_dense);
+                if (exploration_bound.size() > ef) {
+                    exploration_bound.pop();
+                }
+            }
+
+            if (passes_filter_dense(neighbor_dense)) {
+                if (top_candidates.size() < ef || score < top_candidates.top().first) {
+                    top_candidates.emplace(score, neighbor_dense);
+                    if (top_candidates.size() > ef) {
+                        top_candidates.pop();
+                    }
+                }
             } else if (stats) {
                 ++stats->filter_rejections;
             }
-        } else {
-            candidates.emplace(std::numeric_limits<float>::max(), entry_dense);
-        }
+        };
+
+        constexpr bool kHasBatch4 =
+            !std::is_same_v<std::decay_t<ApproxDistBatch4Fn>, std::nullptr_t>;
 
         const size_t max_expansions = std::max<size_t>(ef * 64, 4096);
         size_t expansions = 0;
@@ -2687,73 +2971,55 @@ private:
             // needed to check visited or prefetch quantized codes.
             const auto& neighbors = current_node->neighbors_dense_unlocked(layer);
 
-            // Prefetch first unvisited neighbor's quantized codes
+            unvisited_dense.clear();
             for (size_t neighbor_dense : neighbors) {
-                if (neighbor_dense < dense_nodes_.size() && !visited.is_visited(neighbor_dense)) {
-                    prefetch_fn(neighbor_dense);
-                    break;
-                }
-            }
-
-            size_t prefetch_idx = 0;
-            for (size_t i = 0; i < neighbors.size(); ++i) {
-                const size_t neighbor_dense = neighbors[i];
                 if (neighbor_dense >= dense_nodes_.size() || visited.is_visited(neighbor_dense))
                     continue;
                 visited.visit(neighbor_dense);
-
-                // Prefetch next unvisited neighbor's quantized codes
-                for (size_t j = i + 1; j < neighbors.size() && prefetch_idx <= i; ++j) {
-                    const size_t next_dense = neighbors[j];
-                    if (next_dense < dense_nodes_.size() && !visited.is_visited(next_dense)) {
-                        prefetch_fn(next_dense);
-                        prefetch_idx = j;
-                        break;
-                    }
+                if (unvisited_dense.size() < 4) {
+                    prefetch_fn(neighbor_dense);
                 }
+                unvisited_dense.push_back(neighbor_dense);
+            }
 
-                float neighbor_dist = approx_dist(query, neighbor_dense);
+            const size_t count = unvisited_dense.size();
+            size_t idx = 0;
+            if constexpr (kHasBatch4) {
+                for (; idx + 4 <= count; idx += 4) {
+                    const size_t pf_end = std::min(idx + 8, count);
+                    for (size_t p = idx + 4; p < pf_end; ++p) {
+                        prefetch_fn(unvisited_dense[p]);
+                    }
+                    float dists[4];
+                    approx_dist_batch4(unvisited_dense[idx + 0], unvisited_dense[idx + 1],
+                                       unvisited_dense[idx + 2], unvisited_dense[idx + 3], dists);
+                    if (stats) {
+                        stats->distance_evals += 4;
+                    }
+                    process_neighbor(unvisited_dense[idx + 0], dists[0]);
+                    process_neighbor(unvisited_dense[idx + 1], dists[1]);
+                    process_neighbor(unvisited_dense[idx + 2], dists[2]);
+                    process_neighbor(unvisited_dense[idx + 3], dists[3]);
+                }
+            }
+
+            for (; idx < count; ++idx) {
+                if (idx + 2 < count) {
+                    prefetch_fn(unvisited_dense[idx + 2]);
+                }
+                const size_t neighbor_dense = unvisited_dense[idx];
+                const float neighbor_dist = approx_dist(query, neighbor_dense);
                 if (stats) {
                     ++stats->distance_evals;
                 }
-                if (!std::isfinite(neighbor_dist) || neighbor_dist < kDistanceEpsilon)
-                    continue;
-
-                const float score = config_.clamp_negative_distances
-                                        ? std::max(0.0f, neighbor_dist)
-                                        : neighbor_dist;
-
-                const bool need_more = top_candidates.size() < min_results;
-                const bool should_explore =
-                    need_more || exploration_bound.size() < ef ||
-                    score < exploration_bound.top().first;
-
-                if (should_explore) {
-                    candidates.emplace(score, neighbor_dense);
-                    exploration_bound.emplace(score, neighbor_dense);
-                    if (exploration_bound.size() > ef) {
-                        exploration_bound.pop();
-                    }
-                }
-
-                if (passes_filter_dense(neighbor_dense)) {
-                    if (top_candidates.size() < ef || score < top_candidates.top().first) {
-                        top_candidates.emplace(score, neighbor_dense);
-                        if (top_candidates.size() > ef) {
-                            top_candidates.pop();
-                        }
-                    }
-                } else if (stats) {
-                    ++stats->filter_rejections;
-                }
+                process_neighbor(neighbor_dense, neighbor_dist);
             }
         }
 
+        const auto& top_vec = top_candidates.container();
         std::vector<std::pair<size_t, float>> result;
-        result.reserve(top_candidates.size());
-        while (!top_candidates.empty()) {
-            auto [dist, dense_id] = top_candidates.top();
-            top_candidates.pop();
+        result.reserve(top_vec.size());
+        for (const auto& [dist, dense_id] : top_vec) {
             result.emplace_back(dense_id, dist);
         }
 
@@ -2997,14 +3263,46 @@ private:
         }
     }
 
+    /// Decode a non-float node vector into float32 without per-call heap allocation.
+    /// Uses a caller-provided stack buffer for dim <= 2048 and reuses a thread_local
+    /// buffer for larger dimensions.
+    template <size_t Slot>
+    static std::span<const float> decode_node_to_float(const NodeType& node,
+                                                       float (&stack_buf)[2048]) {
+        const size_t dim = node.vector.size();
+        if (dim <= 2048) {
+            if constexpr (std::same_as<StorageT, utils::float16_t>) {
+                utils::convert_to_float32_inplace(std::span<float>(stack_buf, dim), node.as_span());
+            } else {
+                for (size_t i = 0; i < dim; ++i) {
+                    stack_buf[i] = static_cast<float>(node.vector[i]);
+                }
+            }
+            return std::span<const float>(stack_buf, dim);
+        }
+        static thread_local std::vector<float> tl_buf;
+        if (tl_buf.size() < dim) {
+            tl_buf.resize(dim);
+        }
+        if constexpr (std::same_as<StorageT, utils::float16_t>) {
+            utils::convert_to_float32_inplace(std::span<float>(tl_buf.data(), dim), node.as_span());
+        } else {
+            for (size_t i = 0; i < dim; ++i) {
+                tl_buf[i] = static_cast<float>(node.vector[i]);
+            }
+        }
+        return std::span<const float>(tl_buf.data(), dim);
+    }
+
     /// Distance between two StorageT nodes
     float distance_nodes(const NodeType& n1, const NodeType& n2) const {
         if constexpr (std::same_as<StorageT, float>) {
             return compute_distance(n1.as_span(), n2.as_span());
         } else {
-            auto f1 = n1.as_float32();
-            auto f2 = n2.as_float32();
-            return compute_distance(std::span<const float>(f1), std::span<const float>(f2));
+            alignas(32) float buf1[2048];
+            alignas(32) float buf2[2048];
+            return compute_distance(decode_node_to_float<0>(n1, buf1),
+                                    decode_node_to_float<1>(n2, buf2));
         }
     }
 
@@ -3013,8 +3311,8 @@ private:
         if constexpr (std::same_as<StorageT, float>) {
             return compute_distance(query, node.as_span());
         } else {
-            auto node_vec = node.as_float32();
-            return compute_distance(query, std::span<const float>(node_vec));
+            alignas(32) float buf[2048];
+            return compute_distance(query, decode_node_to_float<0>(node, buf));
         }
     }
 
@@ -3022,10 +3320,10 @@ private:
         if constexpr (std::same_as<StorageT, float>) {
             return compute_comparable_distance(n1.as_span(), n2.as_span());
         } else {
-            auto f1 = n1.as_float32();
-            auto f2 = n2.as_float32();
-            return compute_comparable_distance(std::span<const float>(f1),
-                                               std::span<const float>(f2));
+            alignas(32) float buf1[2048];
+            alignas(32) float buf2[2048];
+            return compute_comparable_distance(decode_node_to_float<0>(n1, buf1),
+                                               decode_node_to_float<1>(n2, buf2));
         }
     }
 
@@ -3033,8 +3331,8 @@ private:
         if constexpr (std::same_as<StorageT, float>) {
             return compute_comparable_distance(query, node.as_span());
         } else {
-            auto node_vec = node.as_float32();
-            return compute_comparable_distance(query, std::span<const float>(node_vec));
+            alignas(32) float buf[2048];
+            return compute_comparable_distance(query, decode_node_to_float<0>(node, buf));
         }
     }
 

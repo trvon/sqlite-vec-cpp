@@ -18,24 +18,45 @@ struct BenchConfig {
     size_t queries = 100;
     size_t dim = 128;
     size_t k = 10;
+    size_t ef = 0; // 0 = use vec0 default
+    std::string quant = "none";
     unsigned int seed = 42;
 };
 
 static BenchConfig parseArgs(int argc, char* argv[]) {
     BenchConfig cfg;
+    auto parse_flag = [&](int& idx, const char* name, std::string& out) -> bool {
+        const size_t len = std::strlen(name);
+        if (std::strcmp(argv[idx], name) == 0 && idx + 1 < argc) {
+            out = argv[++idx];
+            return true;
+        }
+        if (std::strncmp(argv[idx], name, len) == 0 && argv[idx][len] == '=') {
+            out = argv[idx] + len + 1;
+            return true;
+        }
+        return false;
+    };
+
     for (int i = 1; i < argc; ++i) {
-        if (std::strncmp(argv[i], "--rows=", 7) == 0) {
-            cfg.rows = std::stoul(argv[i] + 7);
-        } else if (std::strncmp(argv[i], "--queries=", 10) == 0) {
-            cfg.queries = std::stoul(argv[i] + 10);
-        } else if (std::strncmp(argv[i], "--dim=", 6) == 0) {
-            cfg.dim = std::stoul(argv[i] + 6);
-        } else if (std::strncmp(argv[i], "--k=", 4) == 0) {
-            cfg.k = std::stoul(argv[i] + 4);
-        } else if (std::strncmp(argv[i], "--seed=", 7) == 0) {
-            cfg.seed = static_cast<unsigned int>(std::stoul(argv[i] + 7));
+        std::string val;
+        if (parse_flag(i, "--rows", val)) {
+            cfg.rows = std::stoul(val);
+        } else if (parse_flag(i, "--queries", val)) {
+            cfg.queries = std::stoul(val);
+        } else if (parse_flag(i, "--dim", val)) {
+            cfg.dim = std::stoul(val);
+        } else if (parse_flag(i, "--k", val)) {
+            cfg.k = std::stoul(val);
+        } else if (parse_flag(i, "--ef", val)) {
+            cfg.ef = std::stoul(val);
+        } else if (parse_flag(i, "--quant", val)) {
+            cfg.quant = val;
+        } else if (parse_flag(i, "--seed", val)) {
+            cfg.seed = static_cast<unsigned int>(std::stoul(val));
         } else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("Usage: %s [--rows=N] [--queries=N] [--dim=N] [--k=N] [--seed=N]\n",
+            std::printf("Usage: %s [--rows N] [--queries N] [--dim N] [--k N]"
+                        " [--quant none|lvq8|lvq4|rabitq] [--ef N] [--seed N]\n",
                         argv[0]);
             std::exit(0);
         }
@@ -113,14 +134,18 @@ int main(int argc, char* argv[]) {
     std::printf("============================================================\n");
     std::printf("vec0 ANN Benchmark\n");
     std::printf("============================================================\n");
-    std::printf("rows=%zu queries=%zu dim=%zu k=%zu seed=%u\n", cfg.rows, cfg.queries, cfg.dim,
-                cfg.k, cfg.seed);
+    std::printf("rows=%zu queries=%zu dim=%zu k=%zu quant=%s ef=%zu seed=%u\n", cfg.rows,
+                cfg.queries, cfg.dim, cfg.k, cfg.quant.c_str(), cfg.ef, cfg.seed);
 
     sqlite3* db = nullptr;
     checkRc(db, sqlite3_open(":memory:", &db), "sqlite3_open");
     checkRc(db, sqlite3_vec_init(db, nullptr, nullptr), "sqlite3_vec_init");
     std::string create_sql =
-        "CREATE VIRTUAL TABLE vecs USING vec0(embedding float[" + std::to_string(cfg.dim) + "])";
+        "CREATE VIRTUAL TABLE vecs USING vec0(embedding float[" + std::to_string(cfg.dim) + "]";
+    if (cfg.quant != "none") {
+        create_sql += ", quantization=" + cfg.quant;
+    }
+    create_sql += ")";
     checkRc(db, sqlite3_exec(db, create_sql.c_str(), nullptr, nullptr, nullptr),
             "CREATE VIRTUAL TABLE");
 
@@ -150,13 +175,13 @@ int main(int argc, char* argv[]) {
 
     sqlite3_stmt* ann_stmt = nullptr;
     sqlite3_stmt* exact_stmt = nullptr;
-    checkRc(
-        db,
-        sqlite3_prepare_v2(db,
-                           "SELECT rowid FROM vecs WHERE embedding MATCH ?1 AND k = ?2 ORDER BY "
-                           "distance",
-                           -1, &ann_stmt, nullptr),
-        "prepare ann query");
+    std::string ann_sql = "SELECT rowid FROM vecs WHERE embedding MATCH ?1 AND k = ?2";
+    if (cfg.ef > 0) {
+        ann_sql += " AND ef_search = " + std::to_string(std::max(cfg.ef, cfg.k));
+    }
+    ann_sql += " ORDER BY distance";
+    checkRc(db, sqlite3_prepare_v2(db, ann_sql.c_str(), -1, &ann_stmt, nullptr),
+            "prepare ann query");
     checkRc(
         db,
         sqlite3_prepare_v2(db,

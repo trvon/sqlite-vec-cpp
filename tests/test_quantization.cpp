@@ -882,17 +882,21 @@ void test_store_snapshot_builds() {
 
     auto query = generate_vector(dim, rng);
     auto query_span = std::span<const float>(query);
+    L2Metric<float> exact_metric;
+    auto lvq8_qs = lvq8_store.prepare_query(query_span);
+    auto lvq4_qs = lvq4_store.prepare_query(query_span);
     auto rabitq_qs = rabitq_store.prepare_query(query_span);
 
     for (const auto& entry : snap.entries) {
-        auto lvq8_code = LVQ8::encode(std::span<const float>(entry.vector));
-        float lvq8_expected = LVQ8::l2_distance(query_span, lvq8_code);
-        float lvq8_observed = lvq8_store.l2_distance(query_span, entry.dense_id);
-        assert(approx_equal(lvq8_expected, lvq8_observed, 0.0001f));
+        float exact_dist = exact_metric(query_span, std::span<const float>(entry.vector));
+        float lvq8_observed = lvq8_store.l2_distance(lvq8_qs, entry.dense_id);
+        float lvq8_scalar = std::sqrt(lvq8_store.l2_distance_squared_scalar(query_span, entry.dense_id));
+        assert(lvq8_observed == lvq8_scalar);
+        assert(approx_equal(exact_dist, lvq8_observed, 0.15f));
 
         auto lvq4_code = LVQ4::encode(std::span<const float>(entry.vector));
         float lvq4_expected = LVQ4::l2_distance(query_span, lvq4_code, dim);
-        float lvq4_observed = lvq4_store.l2_distance(query_span, entry.dense_id);
+        float lvq4_observed = lvq4_store.l2_distance(lvq4_qs, entry.dense_id);
         assert(approx_equal(lvq4_expected, lvq4_observed, 0.0001f));
 
         float rabitq_dist = rabitq_store.l2_distance(rabitq_qs, entry.dense_id);
@@ -1021,6 +1025,364 @@ void test_quantized_filtered_deleted_and_parallel_stale() {
     std::cout << "  PASS: quantized filtered full-k and build_parallel staleness work" << std::endl;
 }
 
+void test_lvq8_store_batch4_parity() {
+    std::cout << "Testing LVQ8Store::distance_batch4 bit-for-bit parity with distance()..."
+              << std::endl;
+
+    std::mt19937 rng(2026);
+    for (size_t dim : {15, 16, 31, 64, 128, 384, 385, 768}) {
+        constexpr size_t kN = 32;
+        QuantizationSnapshot snap;
+        snap.dim = dim;
+        snap.generation = 1;
+        for (size_t i = 0; i < kN; ++i) {
+            snap.entries.push_back({i, generate_vector(dim, rng)});
+        }
+
+        for (bool centered : {false, true}) {
+            LVQ8Store store;
+            store.build(snap, centered);
+            // Verify compact memory layout: dim + 8 bytes per vector (+ centroid if centered)
+            const size_t expected_bytes =
+                kN * (dim + 2 * sizeof(float)) + (centered ? dim * sizeof(float) : 0);
+            assert(store.memory_bytes() == expected_bytes);
+
+            auto query = generate_vector(dim, rng);
+            auto pq = store.prepare_query(std::span<const float>(query));
+
+            for (size_t i = 0; i + 4 <= kN; i += 4) {
+                float batch[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+                store.distance_batch4(pq, i, i + 1, i + 2, i + 3, batch);
+                for (size_t lane = 0; lane < 4; ++lane) {
+                    const float single = store.distance(pq, i + lane);
+                    assert(batch[lane] == single); // bit-for-bit equality
+                    assert(std::isfinite(batch[lane]) && batch[lane] >= 0.0f);
+                }
+            }
+        }
+    }
+
+    std::cout << "  PASS: LVQ8Store::distance_batch4 matches distance() bit-for-bit" << std::endl;
+}
+
+void test_lvq4_and_rabitq_store_batch4_parity() {
+    std::cout << "Testing LVQ4Store and RaBitQStore distance_batch4 parity..." << std::endl;
+
+    std::mt19937 rng(777);
+    for (size_t dim : {16, 33, 64, 128, 384}) {
+        constexpr size_t kN = 20;
+        QuantizationSnapshot snap;
+        snap.dim = dim;
+        snap.generation = 1;
+        for (size_t i = 0; i < kN; ++i) {
+            snap.entries.push_back({i, generate_vector(dim, rng)});
+        }
+
+        auto query = generate_vector(dim, rng);
+        auto qspan = std::span<const float>(query);
+
+        // LVQ4Store
+        LVQ4Store lvq4;
+        lvq4.build(snap, true);
+        auto pq4 = lvq4.prepare_query(qspan);
+        for (size_t i = 0; i + 4 <= kN; i += 4) {
+            float batch[4] = {};
+            lvq4.distance_batch4(pq4, i, i + 1, i + 2, i + 3, batch);
+            for (size_t lane = 0; lane < 4; ++lane) {
+                assert(batch[lane] == lvq4.distance(pq4, i + lane));
+            }
+        }
+
+        // RaBitQStore
+        RaBitQStore rabitq;
+        rabitq.build(snap);
+        auto pqr = rabitq.prepare_query(qspan);
+        for (size_t i = 0; i + 4 <= kN; i += 4) {
+            float batch[4] = {};
+            rabitq.distance_batch4(pqr, i, i + 1, i + 2, i + 3, batch);
+            for (size_t lane = 0; lane < 4; ++lane) {
+                assert(batch[lane] == rabitq.distance(pqr, i + lane));
+            }
+        }
+    }
+
+    std::cout << "  PASS: LVQ4Store & RaBitQStore distance_batch4 match distance() bit-for-bit"
+              << std::endl;
+}
+
+void test_fwht_simd_parity_and_involutivity() {
+    std::cout << "Testing SIMD FastRotation::fwht parity & involutivity..." << std::endl;
+
+    std::mt19937 rng(1337);
+    for (size_t dim : {16, 64, 128, 384, 768, 1024}) {
+        FastRotation rot(dim);
+        const size_t n = rot.padded_dim();
+
+        auto input = generate_vector(n, rng);
+        std::vector<float> simd_vec = input;
+        std::vector<float> scalar_vec = input;
+
+        FastRotation::fwht(std::span<float>(simd_vec));
+        FastRotation::fwht_scalar(std::span<float>(scalar_vec));
+
+        // SIMD vs scalar parity (< 1e-5)
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::abs(simd_vec[i] - scalar_vec[i]) < 1e-5f);
+        }
+
+        // Involutivity: (1/n) * fwht(fwht(x)) == x
+        FastRotation::fwht(std::span<float>(simd_vec));
+        const float inv_n = 1.0f / static_cast<float>(n);
+        for (size_t i = 0; i < n; ++i) {
+            assert(std::abs(simd_vec[i] * inv_n - input[i]) < 1e-4f);
+        }
+    }
+
+    std::cout << "  PASS: SIMD FWHT matches scalar (<1e-5) and is involutive across all dims"
+              << std::endl;
+}
+
+void test_lvq8_symmetric_sdot_recall() {
+    std::cout << "Testing LVQ8Store symmetric SDOT recall@10 on 1000x128d & 1000x384d..."
+              << std::endl;
+
+    std::mt19937 rng(4242);
+    for (size_t dim : {size_t{128}, size_t{384}}) {
+        constexpr size_t corpus_size = 1000;
+        constexpr size_t k = 10;
+        constexpr size_t num_queries = 30;
+
+        // Clustered distribution (realistic embedding geometry where HNSW + mean-centering shine)
+        constexpr size_t num_clusters = 20;
+        std::vector<std::vector<float>> centers;
+        centers.reserve(num_clusters);
+        for (size_t c = 0; c < num_clusters; ++c) {
+            centers.push_back(generate_vector(dim, rng));
+        }
+        std::normal_distribution<float> noise(0.0f, 0.25f);
+
+        std::vector<std::vector<float>> corpus;
+        corpus.reserve(corpus_size);
+        for (size_t i = 0; i < corpus_size; ++i) {
+            const auto& center = centers[i % num_clusters];
+            std::vector<float> v(dim);
+            for (size_t d = 0; d < dim; ++d) {
+                v[d] = center[d] + noise(rng);
+            }
+            corpus.push_back(std::move(v));
+        }
+
+        typename HNSWIndex<float, L2Metric<float>>::Config hnsw_config;
+        hnsw_config.M = 16;
+        hnsw_config.M_max = 32;
+        hnsw_config.M_max_0 = 64;
+        hnsw_config.ef_construction = 128;
+        HNSWIndex<float, L2Metric<float>> index(hnsw_config);
+        for (size_t i = 0; i < corpus_size; ++i) {
+            index.insert_single_threaded(i, std::span<const float>(corpus[i]));
+        }
+
+        HNSWQuantizedSearch<float, L2Metric<float>>::Config qconfig;
+        qconfig.quantization = QuantizationType::LVQ8;
+        qconfig.rerank_factor = 2;
+        qconfig.center_lvq = true;
+        HNSWQuantizedSearch<float, L2Metric<float>> qsearch(index, qconfig);
+        qsearch.build_quantization();
+
+        // Also verify HNSWQuantizedSearch::distance_batch4 forwarding
+        auto sample_pq = qsearch.prepare_query(std::span<const float>(corpus[0]));
+        float sample_batch[4] = {};
+        qsearch.distance_batch4(sample_pq, 0, 1, 2, 3, sample_batch);
+        assert(sample_batch[0] >= 0.0f && std::isfinite(sample_batch[0]));
+
+        float total_recall = 0.0f;
+        for (size_t q = 0; q < num_queries; ++q) {
+            const auto& center = centers[q % num_clusters];
+            std::vector<float> query(dim);
+            for (size_t d = 0; d < dim; ++d) {
+                query[d] = center[d] + noise(rng);
+            }
+            auto gt = brute_force_knn(std::span<const float>(query), corpus, k);
+            auto res = qsearch.search(std::span<const float>(query), k, 100);
+            total_recall += compute_recall(res, gt, k);
+        }
+
+        const float avg_recall = total_recall / static_cast<float>(num_queries);
+        std::cout << "  1000x" << dim << "d LVQ-8 SDOT (ef=100, 2x rerank) recall@10 = "
+                  << (avg_recall * 100.0f) << "%" << std::endl;
+        assert(avg_recall >= 0.97f);
+    }
+
+    std::cout << "  PASS: LVQ8Store symmetric SDOT recall@10 >= 97%" << std::endl;
+}
+
+void test_lvq8_numerical_stress() {
+    std::cout << "Testing LVQ8Store numerical stress (0, subnormal, 2e19f, FLT_MAX, NaN, +/-Inf)..."
+              << std::endl;
+
+    constexpr size_t dim = 32;
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    const float inf_val = std::numeric_limits<float>::infinity();
+    const float flt_max = std::numeric_limits<float>::max();
+    const float subnormal = std::numeric_limits<float>::denorm_min();
+
+    // Stored vectors:
+    //   0: normal unit-scale vector
+    //   1: all zeros
+    //   2: subnormals
+    //   3: 2e19f (norm_sq overflows binary32)
+    //   4: FLT_MAX (norm_sq overflows binary32)
+    //   5: contains NaN
+    //   6: contains +Inf
+    //   7: contains -Inf
+    std::vector<std::vector<float>> vecs(8, std::vector<float>(dim, 0.0f));
+    for (size_t d = 0; d < dim; ++d) {
+        vecs[0][d] = (d % 2 == 0) ? 1.0f : -0.5f;
+        vecs[1][d] = 0.0f;
+        vecs[2][d] = subnormal;
+        vecs[3][d] = 2e19f;
+        vecs[4][d] = flt_max;
+        vecs[5][d] = 1.0f;
+        vecs[6][d] = 1.0f;
+        vecs[7][d] = 1.0f;
+    }
+    vecs[5][dim / 2] = nan_val;
+    vecs[6][0] = inf_val;
+    vecs[7][dim - 1] = -inf_val;
+
+    LVQ8Store store;
+    for (size_t i = 0; i < vecs.size(); ++i) {
+        store.add(i, std::span<const float>(vecs[i]));
+    }
+
+    // Stored metadata invariants for invalid/overflowing vectors
+    assert(std::isinf(store.norm_sq[3]) && store.norm_sq[3] > 0.0f);
+    assert(std::isinf(store.norm_sq[4]) && store.norm_sq[4] > 0.0f);
+    for (size_t invalid_id : {size_t{5}, size_t{6}, size_t{7}}) {
+        assert(std::isinf(store.scales[invalid_id]) && store.scales[invalid_id] > 0.0f);
+        assert(std::isinf(store.norm_sq[invalid_id]) && store.norm_sq[invalid_id] > 0.0f);
+    }
+
+    // Normal query against all 8 stored vectors
+    auto pq_normal = store.prepare_query(std::span<const float>(vecs[0]));
+    float batch0[4] = {};
+    float batch1[4] = {};
+    store.distance_batch4(pq_normal, 0, 1, 2, 3, batch0);
+    store.distance_batch4(pq_normal, 4, 5, 6, 7, batch1);
+
+    // Finite cases: normal, zero, subnormal
+    for (size_t id = 0; id < 3; ++id) {
+        const float single = store.distance(pq_normal, id);
+        assert(std::isfinite(single) && single >= 0.0f);
+        assert(batch0[id] == single);
+    }
+    assert(store.distance(pq_normal, 0) < 0.05f);
+    assert(store.distance(pq_normal, 1) > 1.0f);
+
+    // Overflowing norm_sq & non-finite stored vectors MUST return +Inf (never 0.0f or NaN)
+    const float d3 = store.distance(pq_normal, 3);
+    assert(std::isinf(d3) && d3 > 0.0f);
+    assert(batch0[3] == d3);
+    for (size_t lane = 0; lane < 4; ++lane) {
+        const size_t id = 4 + lane;
+        const float single = store.distance(pq_normal, id);
+        assert(std::isinf(single) && single > 0.0f);
+        assert(batch1[lane] == single);
+        const float scalar = store.l2_distance_squared_scalar(std::span<const float>(vecs[0]), id);
+        assert(scalar == single);
+    }
+
+    // Overflowing / non-finite queries against normal stored vectors MUST return +Inf
+    for (size_t qid : {size_t{3}, size_t{4}, size_t{5}, size_t{6}, size_t{7}}) {
+        auto pq_bad = store.prepare_query(std::span<const float>(vecs[qid]));
+        float b[4] = {};
+        store.distance_batch4(pq_bad, 0, 1, 2, 3, b);
+        for (size_t lane = 0; lane < 4; ++lane) {
+            const float single = store.distance(pq_bad, lane);
+            assert(std::isinf(single) && single > 0.0f);
+            assert(b[lane] == single);
+        }
+    }
+
+    std::cout << "  PASS: LVQ8Store numerical stress returns +Inf identically in distance/batch4"
+              << std::endl;
+}
+
+void test_fwht_non_power_of_two_noop() {
+    std::cout << "Testing FastRotation::fwht non-power-of-two safety..." << std::endl;
+
+    for (size_t n : {size_t{0}, size_t{3}, size_t{5}, size_t{6}, size_t{7}, size_t{9}, size_t{15}}) {
+        std::vector<float> orig(n);
+        for (size_t i = 0; i < n; ++i) {
+            orig[i] = static_cast<float>(i + 1) * 0.25f;
+        }
+        std::vector<float> simd_v = orig;
+        std::vector<float> scalar_v = orig;
+
+        FastRotation::fwht(std::span<float>(simd_v));
+        FastRotation::fwht_scalar(std::span<float>(scalar_v));
+
+        assert(simd_v == orig);
+        assert(scalar_v == orig);
+    }
+
+    std::cout << "  PASS: FastRotation::fwht safely no-ops on empty and non-power-of-two spans"
+              << std::endl;
+}
+
+void test_quantized_search_reentrancy_and_preferred_entries() {
+    std::cout << "Testing HNSWQuantizedSearch re-entrancy and preferred_entries forwarding..."
+              << std::endl;
+
+    std::mt19937 rng(2027);
+    const size_t dim = 64;
+    const size_t corpus_size = 120;
+    std::vector<std::vector<float>> corpus;
+    corpus.reserve(corpus_size);
+
+    HNSWIndex<float, L2Metric<float>> index;
+    for (size_t i = 0; i < corpus_size; ++i) {
+        corpus.push_back(generate_vector(dim, rng));
+        index.insert_single_threaded(i, std::span<const float>(corpus.back()));
+    }
+
+    for (auto qtype : {QuantizationType::LVQ8, QuantizationType::RaBitQ}) {
+        HNSWQuantizedSearch<float, L2Metric<float>>::Config qcfg;
+        qcfg.quantization = qtype;
+        qcfg.rerank_factor = 2;
+        HNSWQuantizedSearch<float, L2Metric<float>> qsearch(index, qcfg);
+        qsearch.build_quantization();
+
+        auto outer_query = corpus[0];
+        auto inner_query = corpus[corpus_size - 1];
+        size_t nested_calls = 0;
+
+        // Re-entrant filter callback invokes a nested search on the same thread
+        auto reentrant_filter = [&](size_t id) -> bool {
+            if (nested_calls < 2) {
+                ++nested_calls;
+                auto nested = qsearch.search(std::span<const float>(inner_query), 3, 30);
+                assert(!nested.empty());
+                assert(nested[0].first == corpus_size - 1);
+            }
+            return (id % 2) == 0;
+        };
+
+        std::vector<size_t> entries = {0, 2, 4};
+        auto results = qsearch.search_with_filter(std::span<const float>(outer_query), 5, 50,
+                                                  reentrant_filter, entries);
+        assert(nested_calls > 0);
+        assert(!results.empty());
+        assert(results[0].first == 0);
+        for (const auto& [id, dist] : results) {
+            assert((id % 2) == 0);
+            assert(std::isfinite(dist));
+        }
+    }
+
+    std::cout << "  PASS: re-entrant filter and preferred_entries forwarding work" << std::endl;
+}
+
 // ========== Main ==========
 
 int main() {
@@ -1061,6 +1423,13 @@ int main() {
     test_snapshot_rebuild_consistency();
     test_store_snapshot_builds();
     test_concurrent_insert_snapshot_staleness();
+    test_lvq8_store_batch4_parity();
+    test_lvq4_and_rabitq_store_batch4_parity();
+    test_fwht_simd_parity_and_involutivity();
+    test_lvq8_symmetric_sdot_recall();
+    test_lvq8_numerical_stress();
+    test_fwht_non_power_of_two_noop();
+    test_quantized_search_reentrancy_and_preferred_entries();
     std::cout << std::endl;
 
     std::cout << "=== All quantization tests passed ===" << std::endl;

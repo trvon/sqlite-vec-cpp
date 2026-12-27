@@ -76,9 +76,9 @@ struct BenchmarkResult {
     size_t memory_bytes;
 };
 
-void print_results(const std::vector<BenchmarkResult>& results) {
+void print_results(const std::vector<BenchmarkResult>& results, size_t k) {
     std::cout << std::endl;
-    std::cout << "| Method | Build (ms) | Latency (us) | QPS | Recall@10 | Quant Memory |"
+    std::cout << "| Method | Build (ms) | Latency (us) | QPS | Recall@" << k << " | Quant Memory |"
               << std::endl;
     std::cout << "|--------|------------|--------------|-----|-----------|--------------|"
               << std::endl;
@@ -101,15 +101,42 @@ int main(int argc, char* argv[]) {
     size_t dim = 384;
     size_t num_queries = 100;
     size_t k = 10;
+    std::string quant_filter = "all";
+    size_t single_ef = 0;
 
-    // Parse CLI args
+    auto parse_flag = [&](int& idx, const char* name, std::string& out) -> bool {
+        const size_t len = std::strlen(name);
+        if (std::strcmp(argv[idx], name) == 0 && idx + 1 < argc) {
+            out = argv[++idx];
+            return true;
+        }
+        if (std::strncmp(argv[idx], name, len) == 0 && argv[idx][len] == '=') {
+            out = argv[idx] + len + 1;
+            return true;
+        }
+        return false;
+    };
+
+    // Parse CLI args (supports both --flag VALUE and --flag=VALUE)
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--corpus") == 0 && i + 1 < argc) {
-            corpus_size = std::stoul(argv[++i]);
-        } else if (std::strcmp(argv[i], "--dim") == 0 && i + 1 < argc) {
-            dim = std::stoul(argv[++i]);
-        } else if (std::strcmp(argv[i], "--queries") == 0 && i + 1 < argc) {
-            num_queries = std::stoul(argv[++i]);
+        std::string val;
+        if (parse_flag(i, "--corpus", val) || parse_flag(i, "--rows", val)) {
+            corpus_size = std::stoul(val);
+        } else if (parse_flag(i, "--dim", val)) {
+            dim = std::stoul(val);
+        } else if (parse_flag(i, "--queries", val)) {
+            num_queries = std::stoul(val);
+        } else if (parse_flag(i, "--k", val)) {
+            k = std::stoul(val);
+        } else if (parse_flag(i, "--quant", val)) {
+            quant_filter = val;
+        } else if (parse_flag(i, "--ef", val)) {
+            single_ef = std::stoul(val);
+        } else if (std::strcmp(argv[i], "--help") == 0) {
+            std::cout << "Usage: " << argv[0]
+                      << " [--corpus|--rows N] [--dim D] [--queries Q] [--k K]"
+                         " [--quant all|none|lvq8|lvq4|rabitq] [--ef N]\n";
+            return 0;
         }
     }
 
@@ -171,7 +198,7 @@ int main(int argc, char* argv[]) {
         size_t rerank_factor;
     };
 
-    std::vector<BenchConfig> configs = {
+    std::vector<BenchConfig> all_configs = {
         {"FP32 baseline", QuantizationType::None, 1},
         {"LVQ-8 (2x rerank)", QuantizationType::LVQ8, 2},
         {"LVQ-8 (3x rerank)", QuantizationType::LVQ8, 3},
@@ -180,7 +207,32 @@ int main(int argc, char* argv[]) {
         {"RaBitQ (5x rerank)", QuantizationType::RaBitQ, 5},
     };
 
-    for (size_t ef_search : {50, 100, 200}) {
+    std::vector<BenchConfig> configs;
+    for (const auto& c : all_configs) {
+        if (quant_filter == "all" ||
+            (quant_filter == "none" && c.qtype == QuantizationType::None) ||
+            (quant_filter == "lvq8" && c.qtype == QuantizationType::LVQ8) ||
+            (quant_filter == "lvq4" && c.qtype == QuantizationType::LVQ4) ||
+            (quant_filter == "rabitq" && c.qtype == QuantizationType::RaBitQ)) {
+            configs.push_back(c);
+        }
+    }
+    if (configs.empty()) {
+        std::cerr << "Unknown --quant mode: " << quant_filter
+                  << " (expected all|none|lvq8|lvq4|rabitq)\n";
+        return 1;
+    }
+
+    std::vector<size_t> ef_values;
+    if (single_ef > 0) {
+        ef_values.push_back(std::max(single_ef, k));
+    } else {
+        for (size_t ef : {size_t{50}, size_t{100}, size_t{200}}) {
+            ef_values.push_back(std::max(ef, k));
+        }
+    }
+
+    for (size_t ef_search : ef_values) {
         std::cout << std::endl << "--- ef_search = " << ef_search << " ---" << std::endl;
         results.clear();
 
@@ -226,7 +278,7 @@ int main(int argc, char* argv[]) {
             results.push_back(br);
         }
 
-        print_results(results);
+        print_results(results, k);
     }
 
     // Memory summary
